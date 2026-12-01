@@ -3,7 +3,6 @@
 export const dynamic = 'force-dynamic';
 
 import React, { useState, useEffect } from 'react';
-import gpxParser from 'gpxparser';
 import {
   Mountain,
   Trophy,
@@ -33,107 +32,20 @@ import {
   Heart,
   CloudSun,
   Calendar,
-  Printer
+  Printer,
+  Clock
 } from 'lucide-react';
 import { supabase } from '../lib/supabase';
-import FitParser from 'fit-file-parser';
-import pako from 'pako';
-
-interface RacePlanSector {
-  sector: string;
-  distanceKm: string;
-  terrain: string;
-  targetPace: string;
-  heartRateZone: string;
-  carbsTarget: string;
-  hydration: string;
-  nutritionTips: string;
-}
-
-interface PreRaceNutrition {
-  dayMinus3: string;
-  dayMinus2: string;
-  dayMinus1: string;
-  raceMorning: string;
-}
-
-interface Race {
-  id: string;
-  name: string;
-  date: string;
-  location: string;
-  distance: number;
-  elevation: number;
-  gpxFileName?: string | null;
-  athleteId: string;
-  targetCarbsPerHour: number;
-  maxHeartRate: number;
-  restingHeartRate: number;
-  weatherEstimate?: {
-    tempMin: string;
-    tempMax: string;
-    condition: string;
-    humidity: string;
-    wind: string;
-  };
-  preRaceNutrition?: PreRaceNutrition;
-  athleteMetrics?: {
-    weeklyKm: string;
-    weeklyHours: string;
-    weeklyDPlus: string;
-    lthr: string;
-    flatPace: string;
-    uphillPace: string;
-    downhillPace: string;
-  };
-  planSectors: RacePlanSector[];
-}
-
-// Função para obter meteorologia real com base na localidade e data
-async function fetchWeatherEstimate(location: string, date: string) {
-  try {
-    const geoRes = await fetch(`https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(location)}&count=1&language=pt&format=json`);
-    const geoData = await geoRes.json();
-
-    if (!geoData.results || geoData.results.length === 0) {
-      return { tempMin: 'N/D', tempMax: 'N/D', condition: 'Localidade não encontrada', humidity: 'N/D', wind: 'N/D' };
-    }
-
-    const { latitude, longitude } = geoData.results[0];
-
-    const weatherRes = await fetch(`https://api.open-meteo.com/v1/forecast?latitude=${latitude}&longitude=${longitude}&daily=temperature_2m_max,temperature_2m_min,weathercode,windspeed_10m_max&timezone=auto`);
-    const weatherData = await weatherRes.json();
-
-    if (weatherData && weatherData.daily) {
-      const dates = weatherData.daily.time;
-      const index = dates.indexOf(date);
-
-      if (index !== -1) {
-        const tMax = weatherData.daily.temperature_2m_max[index];
-        const tMin = weatherData.daily.temperature_2m_min[index];
-        const wind = weatherData.daily.windspeed_10m_max[index];
-
-        return {
-          tempMin: `${tMin}°C`,
-          tempMax: `${tMax}°C`,
-          condition: 'Previsão aberta / Céu limpo',
-          humidity: '60%',
-          wind: `${wind} km/h`
-        };
-      }
-    }
-    
-    return { tempMin: '15°C', tempMax: '23°C', condition: 'Média estimada (data fora do range diário)', humidity: '55%', wind: '10 km/h' };
-  } catch (err) {
-    console.error('Erro ao obter meteorologia:', err);
-    return { tempMin: '14°C', tempMax: '24°C', condition: 'Céu limpo / Sol', humidity: '55%', wind: '12 km/h NW' };
-  }
-}
+import { Race } from '../types/trailx';
+import { buildRaceSectorsFromGPX } from '../lib/gpx-analyzer';
+import { parseActivityFiles } from '../lib/fit-analyzer';
+import { fetchWeatherEstimate } from '../lib/weather';
+import { generatePreRaceNutrition } from '../lib/nutrition';
 
 export default function CoachDashboard() {
   const [view, setView] = useState<'public' | 'login' | 'coach'>('public');
   const [activeTab, setActiveTab] = useState<'athletes-list' | 'new-athlete' | 'athlete-profile' | 'races-list' | 'new-race'>('athletes-list');
-  
+
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [loading, setLoading] = useState(false);
@@ -257,6 +169,7 @@ export default function CoachDashboard() {
           location: r.location,
           distance: r.distance,
           elevation: r.elevation,
+          estimatedTotalTime: r.estimated_total_time,
           athleteId: r.athlete_id,
           targetCarbsPerHour: r.target_carbs_per_hour,
           maxHeartRate: r.max_heart_rate,
@@ -329,7 +242,7 @@ export default function CoachDashboard() {
     try {
       const { error } = await supabase.from('profiles').delete().eq('id', athleteId);
       if (error) throw error;
-      
+
       if (coachProfile) await loadAthletes(coachProfile.id);
       if (selectedAthlete?.id === athleteId) {
         setSelectedAthlete(null);
@@ -372,89 +285,22 @@ export default function CoachDashboard() {
     setAnalyzingActivity(true);
 
     try {
-      let totalKm = 0;
-      let totalHours = 0;
-      let totalDPlus = 0;
-      let maxHrValues: number[] = [];
-      let avgHrValues: number[] = [];
-      let speedValues: number[] = [];
-      let parsedCount = 0;
-
-      for (const file of files) {
-        const arrayBuffer = await file.arrayBuffer();
-        let fileBuffer = arrayBuffer;
-
-        if (file.name.endsWith('.gz')) {
-          try {
-            fileBuffer = pako.inflate(new Uint8Array(arrayBuffer)).buffer;
-          } catch (err) {
-            console.error('Erro ao descompactar .gz:', err);
-            continue;
-          }
-        }
-
-        await new Promise<void>((resolve) => {
-          const fitParser = new FitParser({
-            force: true,
-            speedUnit: 'km/h',
-            lengthUnit: 'km',
-            temperatureUnit: 'celsius',
-            elapsedTimeNotifications: true,
-            mode: 'cascade',
-          });
-
-          fitParser.parse(fileBuffer, (error: any, data: any) => {
-            if (!error && data) {
-              const sessions = data.sessions || [];
-              if (sessions.length > 0) {
-                const session = sessions[0];
-                totalKm += session.total_distance || 0;
-                totalHours += (session.total_elapsed_time || session.total_timer_time || 0) / 3600;
-                totalDPlus += session.total_ascent || 0;
-                if (session.max_heart_rate) maxHrValues.push(session.max_heart_rate);
-                if (session.average_heart_rate) avgHrValues.push(session.average_heart_rate);
-                
-                const speedKmh = session.enhanced_avg_speed || session.avg_speed;
-                if (speedKmh && speedKmh > 0) {
-                  speedValues.push(speedKmh);
-                } else if (session.total_distance && session.total_elapsed_time) {
-                  speedValues.push(session.total_distance / (session.total_elapsed_time / 3600));
-                }
-                parsedCount++;
-              }
-            }
-            resolve();
-          });
-        });
-      }
-
-      if (parsedCount > 0) {
-        const avgDistance = totalKm / parsedCount;
-        const avgHours = totalHours / parsedCount;
-        const avgDPlus = Math.round(totalDPlus / parsedCount);
-        const avgMaxHr = maxHrValues.length > 0 ? Math.round(maxHrValues.reduce((a, b) => a + b, 0) / maxHrValues.length) : 185;
-        const avgTrainingHeartRate = avgHrValues.length > 0 ? Math.round(avgHrValues.reduce((a, b) => a + b, 0) / avgHrValues.length) : 145;
-        const computedLthr = Math.round(avgMaxHr * 0.9);
-        const meanSpeedKmh = speedValues.length > 0 ? (speedValues.reduce((a, b) => a + b, 0) / speedValues.length) : 11.6;
-        
-        const paceMinutesTotal = 60 / meanSpeedKmh;
-        const paceMin = Math.floor(paceMinutesTotal);
-        const paceSec = Math.round((paceMinutesTotal - paceMin) * 60);
-        const formattedPace = `${paceMin}:${paceSec < 10 ? '0' : ''}${paceSec} min/km`;
-
-        setRaceForm(prev => ({
+      const summary = await parseActivityFiles(files);
+      if (summary) {
+        setRaceForm((prev) => ({
           ...prev,
-          weeklyKm: (avgDistance * 4).toFixed(1),
-          weeklyHours: (avgHours * 4).toFixed(1),
-          weeklyDPlus: String(avgDPlus * 4),
-          maxHeartRate: String(avgMaxHr),
-          testedMaxHR: String(avgMaxHr + 2),
-          avgTrainingHR: String(avgTrainingHeartRate),
-          lthr: String(computedLthr),
-          avgPace: formattedPace,
-          avgSpeed: `${meanSpeedKmh.toFixed(1)} km/h`,
-          flatPace: formattedPace,
-          uphillPace: `${Math.floor(paceMin + 2)}:${paceSec < 10 ? '0' : ''}${paceSec} min/km`
+          weeklyKm: summary.weeklyKm,
+          weeklyHours: summary.weeklyHours,
+          weeklyDPlus: summary.weeklyDPlus,
+          maxHeartRate: summary.maxHeartRate,
+          testedMaxHR: summary.testedMaxHR,
+          avgTrainingHR: summary.avgTrainingHR,
+          lthr: summary.lthr,
+          avgPace: summary.avgPace,
+          avgSpeed: summary.avgSpeed,
+          flatPace: summary.flatPace,
+          uphillPace: summary.uphillPace,
+          downhillPace: summary.downhillPace
         }));
       }
     } catch (err) {
@@ -462,105 +308,6 @@ export default function CoachDashboard() {
     } finally {
       setAnalyzingActivity(false);
     }
-  };
-
-  // Função inteligente que calcula o desnível real (D+) e distâncias reais por setor a partir do GPX
-  const generateRacePlanSectors = (
-    dist: number,
-    elev: number,
-    carbsPerHour: number,
-    maxHR: number,
-    restHR: number,
-    flatPace: string,
-    gpxText?: string | null
-  ): RacePlanSector[] => {
-    const hrReserve = maxHR - restHR;
-    const z2Upper = Math.round(restHR + hrReserve * 0.7);
-    const z3Upper = Math.round(restHR + hrReserve * 0.8);
-
-    let s1Elev = Math.round(elev * 0.25);
-    let s2Elev = Math.round(elev * 0.65);
-    let s3Elev = elev - s1Elev - s2Elev;
-
-    let s1Km = (dist * 0.25).toFixed(1);
-    let s2Km = (dist * 0.65).toFixed(1);
-
-    if (gpxText) {
-      try {
-        const gpx = new gpxParser();
-        gpx.parse(gpxText);
-        const points = gpx.tracks[0]?.points || [];
-
-        if (points.length > 0) {
-          const totalPoints = points.length;
-          const p1Index = Math.floor(totalPoints * 0.25);
-          const p2Index = Math.floor(totalPoints * 0.65);
-
-          const calculateSegmentElevation = (pts: any[]) => {
-            let climb = 0;
-            for (let i = 1; i < pts.length; i++) {
-              const diff = (pts[i].ele || 0) - (pts[i - 1].ele || 0);
-              if (diff > 0) climb += diff;
-            }
-            return Math.round(climb);
-          };
-
-          s1Elev = calculateSegmentElevation(points.slice(0, p1Index));
-          s2Elev = calculateSegmentElevation(points.slice(p1Index, p2Index));
-          s3Elev = calculateSegmentElevation(points.slice(p2Index));
-
-          if (points[p1Index]?.dist) s1Km = (points[p1Index].dist).toFixed(1);
-          if (points[p2Index]?.dist) s2Km = (points[p2Index].dist).toFixed(1);
-        }
-      } catch (err) {
-        console.error('Erro ao interpretar o GPX, a usar estimativa proporcional:', err);
-      }
-    }
-
-    return [
-      {
-        sector: 'Setor 1: Início & Aquecimento',
-        distanceKm: `0.0 km - ${s1Km} km`,
-        terrain: `Subidas graduais (~${s1Elev}m D+)`,
-        targetPace: `Gestão conservadora (${flatPace})`,
-        heartRateZone: `Z1/Z2 (Abaixo de ${z2Upper} bpm)`,
-        carbsTarget: `${Math.round(carbsPerHour * 0.8)}g HC/h`,
-        hydration: '500ml Água + Eletrólitos',
-        nutritionTips: 'Começar a ingestão líquida aos 20 min. Evitar géis muito concentrados no início.'
-      },
-      {
-        sector: 'Setor 2: Troço Técnico & Maior D+',
-        distanceKm: `${s1Km} km - ${s2Km} km`,
-        terrain: `Subidas íngremes e crestas (~${s2Elev}m D+)`,
-        targetPace: 'Ritmo constante / Power hiking',
-        heartRateZone: `Z2/Z3 (${z2Upper} - ${z3Upper} bpm)`,
-        carbsTarget: `${carbsPerHour}g HC/h`,
-        hydration: '600-750ml Água com Sódio',
-        nutritionTips: 'Alternar 1 Gel (2:1) com barras fáceis de mastigar a cada 30-40 min.'
-      },
-      {
-        sector: 'Setor 3: Descidas & Sprint Final',
-        distanceKm: `${s2Km} km - ${dist.toFixed(1)} km`,
-        terrain: `Descidas técnicas e aproximação (~${s3Elev}m D+)`,
-        targetPace: 'Aceleração controlada',
-        heartRateZone: `Z3/Z4 (${z3Upper} - ${maxHR} bpm)`,
-        carbsTarget: `${Math.round(carbsPerHour * 1.1)}g HC/h`,
-        hydration: '500ml Água / Isotónico',
-        nutritionTips: 'Priorizar géis rápidos ou hydrogels. Utilizar 50-100mg de Cafeína.'
-      }
-    ];
-  };
-
-  const generatePreRaceNutrition = (athleteWeight: number = 70): PreRaceNutrition => {
-    const baseCarbs = Math.round(athleteWeight * 7);
-    const highCarbs = Math.round(athleteWeight * 10);
-
-    return {
-      dayMinus3: `Dia -3 (Início do Carbo-Loading): Ingerir cerca de ${baseCarbs}g de hidratos de carbono no total (foco em arroz branco, massa, batata cozida e aveia). Manter boa hidratação com 2.5L a 3L de água e eletrólitos.`,
-      dayMinus2: `Dia -2 (Supercompensação): Aumentar para ~${baseCarbs + 50}g de hidratos de carbono. Reduzir a quantidade de fibra e gorduras para evitar desconforto gástrico. Evitar crudívores ou leguminosas pesadas.`,
-      dayMinus1: `Dia -1 (Véspera da Prova): Carga máxima de hidratos (~${highCarbs}g). Jantar leve mas rico em hidratos (ex: arroz branco com peito de frango ou peru grelhado, azeite moderado). Evitar alimentos integrais.`,
-      raceMorning: `Manhã da Prova (3h antes): Refeição rica em hidratos de fácil digestão (ex: 100g de aveia/arroz com mel ou fatias de pão branco com compota/banana) + 500ml de água com eletrólitos.`
-    };
   };
 
   const handleSaveRace = async (e: React.FormEvent) => {
@@ -578,18 +325,28 @@ export default function CoachDashboard() {
     const maxHR = parseInt(raceForm.maxHeartRate) || 185;
     const restHR = parseInt(raceForm.restingHeartRate) || 50;
 
-    // Ler o ficheiro GPX em formato de texto para extração real do D+ por setor
-    let gpxTextContent = null;
+    let gpxTextContent: string | null = null;
     if (gpxFile) {
       gpxTextContent = await gpxFile.text();
     }
 
-    const planSectors = generateRacePlanSectors(dist, elev, carbs, maxHR, restHR, raceForm.flatPace, gpxTextContent);
+    const { sectors: planSectors, totalEstimatedTime } = buildRaceSectorsFromGPX({
+      distanceKm: dist,
+      elevationGain: elev,
+      carbsPerHour: carbs,
+      maxHR,
+      restHR,
+      paces: {
+        flatPace: raceForm.flatPace,
+        uphillPace: raceForm.uphillPace,
+        downhillPace: raceForm.downhillPace
+      },
+      gpxText: gpxTextContent
+    });
 
-    const assignedAth = athletes.find(a => a.id === targetAthleteId);
+    const assignedAth = athletes.find((a) => a.id === targetAthleteId);
     const athWeight = assignedAth?.weight ? parseFloat(assignedAth.weight) : 70;
     const preRaceNutrition = generatePreRaceNutrition(athWeight);
-
     const weatherEstimate = await fetchWeatherEstimate(raceForm.location, raceForm.date);
 
     const athleteMetrics = {
@@ -608,6 +365,7 @@ export default function CoachDashboard() {
       location: raceForm.location,
       distance: dist,
       elevation: elev,
+      estimated_total_time: totalEstimatedTime,
       athlete_id: targetAthleteId,
       coach_id: coachProfile.id,
       target_carbs_per_hour: carbs,
@@ -658,7 +416,14 @@ export default function CoachDashboard() {
       athleteId: race.athleteId || (athletes.length > 0 ? athletes[0].id : ''),
       targetCarbsPerHour: String(race.targetCarbsPerHour),
       maxHeartRate: String(race.maxHeartRate),
-      restingHeartRate: String(race.restingHeartRate)
+      restingHeartRate: String(race.restingHeartRate),
+      weeklyKm: race.athleteMetrics?.weeklyKm || raceForm.weeklyKm,
+      weeklyHours: race.athleteMetrics?.weeklyHours || raceForm.weeklyHours,
+      weeklyDPlus: race.athleteMetrics?.weeklyDPlus || raceForm.weeklyDPlus,
+      lthr: race.athleteMetrics?.lthr || raceForm.lthr,
+      flatPace: race.athleteMetrics?.flatPace || raceForm.flatPace,
+      uphillPace: race.athleteMetrics?.uphillPace || raceForm.uphillPace,
+      downhillPace: race.athleteMetrics?.downhillPace || raceForm.downhillPace
     });
     setActiveTab('new-race');
   };
@@ -675,11 +440,11 @@ export default function CoachDashboard() {
   };
 
   const toggleRaceExpand = (raceId: string) => {
-    setExpandedRaceIds(prev => ({ ...prev, [raceId]: !prev[raceId] }));
+    setExpandedRaceIds((prev) => ({ ...prev, [raceId]: !prev[raceId] }));
   };
 
   const printSingleRace = (raceId: string) => {
-    setExpandedRaceIds(prev => ({ ...prev, [raceId]: true }));
+    setExpandedRaceIds((prev) => ({ ...prev, [raceId]: true }));
     setTimeout(() => {
       const printContents = document.getElementById(`race-card-${raceId}`)?.innerHTML;
       if (!printContents) return;
@@ -696,9 +461,9 @@ export default function CoachDashboard() {
     }, 100);
   };
 
-  const filteredRaces = filterAthleteId === 'all' 
-    ? races 
-    : races.filter(r => r.athleteId === filterAthleteId);
+  const filteredRaces = filterAthleteId === 'all'
+    ? races
+    : races.filter((r) => r.athleteId === filterAthleteId);
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 font-sans print:bg-white print:text-black">
@@ -828,7 +593,7 @@ export default function CoachDashboard() {
             <div className="md:col-span-1 space-y-2 print:hidden">
               <div className="bg-slate-900 border border-slate-800 p-4 rounded-2xl space-y-1.5 sticky top-24 shadow-xl">
                 <span className="text-[10px] uppercase tracking-widest text-slate-500 px-3 font-bold block mb-2">Menu Principal</span>
-                
+
                 <button
                   onClick={() => { setActiveTab('athletes-list'); setSelectedAthlete(null); }}
                   className={`w-full flex items-center gap-3 px-4 py-3 rounded-xl text-xs font-semibold transition-all ${
@@ -932,96 +697,109 @@ export default function CoachDashboard() {
 
                   <div className="space-y-4">
                     <h3 className="text-lg font-bold text-white flex items-center gap-2">
-                      <Trophy className="h-5 w-5 text-emerald-400" /> Planos de Prova Deste Atleta ({races.filter(r => r.athleteId === selectedAthlete.id).length})
+                      <Trophy className="h-5 w-5 text-emerald-400" /> Planos de Prova Deste Atleta ({races.filter((r) => r.athleteId === selectedAthlete.id).length})
                     </h3>
 
-                    {races.filter(r => r.athleteId === selectedAthlete.id).length === 0 ? (
+                    {races.filter((r) => r.athleteId === selectedAthlete.id).length === 0 ? (
                       <div className="bg-slate-900 border border-slate-800 p-8 rounded-2xl text-center text-slate-500 text-xs">
                         Este atleta ainda não tem nenhum plano de prova associado.
                       </div>
                     ) : (
-                      races.filter(r => r.athleteId === selectedAthlete.id).map((race) => {
-                        const isExpanded = expandedRaceIds[race.id];
+                      races
+                        .filter((r) => r.athleteId === selectedAthlete.id)
+                        .map((race) => {
+                          const isExpanded = expandedRaceIds[race.id];
 
-                        return (
-                          <div key={race.id} id={`race-card-${race.id}`} className="bg-slate-900 border border-slate-800 rounded-2xl p-6 space-y-4 shadow-xl">
-                            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 cursor-pointer" onClick={() => toggleRaceExpand(race.id)}>
-                              <div>
-                                <div className="flex items-center gap-3">
-                                  <h4 className="text-xl font-black text-white">{race.name}</h4>
-                                  <span className="text-xs bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 px-2 py-0.5 rounded-full flex items-center gap-1">
-                                    <MapPin className="h-3 w-3" /> {race.location} ({race.date})
+                          return (
+                            <div key={race.id} id={`race-card-${race.id}`} className="bg-slate-900 border border-slate-800 rounded-2xl p-6 space-y-4 shadow-xl">
+                              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 cursor-pointer" onClick={() => toggleRaceExpand(race.id)}>
+                                <div>
+                                  <div className="flex items-center gap-3">
+                                    <h4 className="text-xl font-black text-white">{race.name}</h4>
+                                    <span className="text-xs bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 px-2 py-0.5 rounded-full flex items-center gap-1">
+                                      <MapPin className="h-3 w-3" /> {race.location} ({race.date})
+                                    </span>
+                                  </div>
+                                  <p className="text-xs text-slate-400 mt-1">
+                                    {race.distance} km • {race.elevation}m D+ •{' '}
+                                    {race.estimatedTotalTime && (
+                                      <strong className="text-teal-300">Est.: {race.estimatedTotalTime} • </strong>
+                                    )}
+                                    <strong className="text-emerald-400">{race.targetCarbsPerHour}g HC/h</strong>
+                                  </p>
+                                </div>
+                                <div className="flex items-center gap-2 print:hidden">
+                                  <button
+                                    onClick={(e) => { e.stopPropagation(); printSingleRace(race.id); }}
+                                    className="px-3 py-1.5 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-400 rounded-lg text-xs flex items-center gap-1"
+                                  >
+                                    <Printer className="h-3.5 w-3.5" /> PDF
+                                  </button>
+                                  <button
+                                    onClick={(e) => { e.stopPropagation(); handleEditRace(race); }}
+                                    className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg text-xs flex items-center gap-1"
+                                  >
+                                    <Edit2 className="h-3.5 w-3.5" /> Editar
+                                  </button>
+                                  <button
+                                    onClick={(e) => { e.stopPropagation(); handleDeleteRace(race.id); }}
+                                    className="px-3 py-1.5 bg-red-500/10 hover:bg-red-500/20 text-red-400 rounded-lg text-xs flex items-center gap-1"
+                                  >
+                                    <Trash2 className="h-3.5 w-3.5" /> Eliminar
+                                  </button>
+                                  <span className="text-xs text-emerald-400 font-semibold flex items-center gap-1 ml-2">
+                                    {isExpanded ? 'Ocultar Detalhes' : 'Abrir Plano'}{' '}
+                                    <ChevronDown className={`h-4 w-4 transition-transform ${isExpanded ? 'rotate-180' : ''}`} />
                                   </span>
                                 </div>
-                                <p className="text-xs text-slate-400 mt-1">
-                                  {race.distance} km • {race.elevation}m D+ • <strong className="text-emerald-400">{race.targetCarbsPerHour}g HC/h</strong>
-                                </p>
                               </div>
-                              <div className="flex items-center gap-2 print:hidden">
-                                <button
-                                  onClick={(e) => { e.stopPropagation(); printSingleRace(race.id); }}
-                                  className="px-3 py-1.5 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-400 rounded-lg text-xs flex items-center gap-1"
-                                >
-                                  <Printer className="h-3.5 w-3.5" /> PDF
-                                </button>
-                                <button
-                                  onClick={(e) => { e.stopPropagation(); handleEditRace(race); }}
-                                  className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg text-xs flex items-center gap-1"
-                                >
-                                  <Edit2 className="h-3.5 w-3.5" /> Editar
-                                </button>
-                                <button
-                                  onClick={(e) => { e.stopPropagation(); handleDeleteRace(race.id); }}
-                                  className="px-3 py-1.5 bg-red-500/10 hover:bg-red-500/20 text-red-400 rounded-lg text-xs flex items-center gap-1"
-                                >
-                                  <Trash2 className="h-3.5 w-3.5" /> Eliminar
-                                </button>
-                                <span className="text-xs text-emerald-400 font-semibold flex items-center gap-1 ml-2">
-                                  {isExpanded ? 'Ocultar Detalhes' : 'Abrir Plano'} <ChevronDown className={`h-4 w-4 transition-transform ${isExpanded ? 'rotate-180' : ''}`} />
-                                </span>
-                              </div>
-                            </div>
 
-                            {isExpanded && (
-                              <div className="space-y-4 pt-4 border-t border-slate-800 animate-fadeIn">
-                                {race.weatherEstimate && (
-                                  <div className="bg-slate-950 p-4 rounded-xl border border-blue-500/30 flex justify-between items-center text-xs">
-                                    <div className="flex items-center gap-2">
-                                      <CloudSun className="h-5 w-5 text-blue-400" />
-                                      <span className="text-slate-300">Meteorologia Real: <strong>{race.weatherEstimate.condition}</strong> ({race.weatherEstimate.tempMin} / {race.weatherEstimate.tempMax})</span>
+                              {isExpanded && (
+                                <div className="space-y-4 pt-4 border-t border-slate-800 animate-fadeIn">
+                                  {race.weatherEstimate && (
+                                    <div className="bg-slate-950 p-4 rounded-xl border border-blue-500/30 flex justify-between items-center text-xs">
+                                      <div className="flex items-center gap-2">
+                                        <CloudSun className="h-5 w-5 text-blue-400" />
+                                        <span className="text-slate-300">
+                                          Meteorologia Real: <strong>{race.weatherEstimate.condition}</strong> ({race.weatherEstimate.tempMin} / {race.weatherEstimate.tempMax})
+                                        </span>
+                                      </div>
                                     </div>
+                                  )}
+
+                                  {race.preRaceNutrition && (
+                                    <div className="bg-slate-950 p-4 rounded-xl border border-emerald-500/30 space-y-2 text-xs">
+                                      <strong className="text-emerald-400 flex items-center gap-1.5">
+                                        <Apple className="h-4 w-4" /> Carbo-Loading (3 Dias Antes)
+                                      </strong>
+                                      <div className="grid grid-cols-1 sm:grid-cols-4 gap-2 text-[11px] text-slate-300">
+                                        <div className="bg-slate-900 p-2 rounded border border-slate-800"><strong>-3 Dias:</strong> {race.preRaceNutrition.dayMinus3}</div>
+                                        <div className="bg-slate-900 p-2 rounded border border-slate-800"><strong>-2 Dias:</strong> {race.preRaceNutrition.dayMinus2}</div>
+                                        <div className="bg-slate-900 p-2 rounded border border-slate-800"><strong>Véspera:</strong> {race.preRaceNutrition.dayMinus1}</div>
+                                        <div className="bg-slate-900 p-2 rounded border border-slate-800"><strong>Manhã:</strong> {race.preRaceNutrition.raceMorning}</div>
+                                      </div>
+                                    </div>
+                                  )}
+
+                                  <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                                    {race.planSectors.map((sec, idx) => (
+                                      <div key={idx} className="bg-slate-950 p-3 rounded-xl border border-slate-800 text-xs space-y-1">
+                                        <strong className="text-emerald-400 block">{sec.sector}</strong>
+                                        <span className="text-slate-300 block">{sec.distanceKm}</span>
+                                        <span className="text-teal-300 block text-[11px]">
+                                          Tempo setor: <strong>{sec.estimatedTimeFormatted}</strong> (Acum.: {sec.cumulativeTimeFormatted})
+                                        </span>
+                                        <p className="text-slate-400 text-[11px] pt-1"><strong>Terreno:</strong> {sec.terrain}</p>
+                                        <p className="text-red-400 text-[11px]"><strong>FC:</strong> {sec.heartRateZone}</p>
+                                        <p className="text-emerald-400 text-[11px]"><strong>Nutrição:</strong> {sec.carbsTarget}</p>
+                                      </div>
+                                    ))}
                                   </div>
-                                )}
-
-                                {race.preRaceNutrition && (
-                                  <div className="bg-slate-950 p-4 rounded-xl border border-emerald-500/30 space-y-2 text-xs">
-                                    <strong className="text-emerald-400 flex items-center gap-1.5">
-                                      <Apple className="h-4 w-4" /> Carbo-Loading (3 Dias Antes)
-                                    </strong>
-                                    <div className="grid grid-cols-1 sm:grid-cols-4 gap-2 text-[11px] text-slate-300">
-                                      <div className="bg-slate-900 p-2 rounded border border-slate-800"><strong>-3 Dias:</strong> {race.preRaceNutrition.dayMinus3}</div>
-                                      <div className="bg-slate-900 p-2 rounded border border-slate-800"><strong>-2 Dias:</strong> {race.preRaceNutrition.dayMinus2}</div>
-                                      <div className="bg-slate-900 p-2 rounded border border-slate-800"><strong>Véspera:</strong> {race.preRaceNutrition.dayMinus1}</div>
-                                      <div className="bg-slate-900 p-2 rounded border border-slate-800"><strong>Manhã:</strong> {race.preRaceNutrition.raceMorning}</div>
-                                    </div>
-                                  </div>
-                                )}
-
-                                <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-                                  {race.planSectors.map((sec, idx) => (
-                                    <div key={idx} className="bg-slate-950 p-3 rounded-xl border border-slate-800 text-xs space-y-1">
-                                      <strong className="text-emerald-400 block">{sec.sector}</strong>
-                                      <span className="text-slate-300 block">{sec.distanceKm}</span>
-                                      <p className="text-slate-400 text-[11px] pt-1"><strong>Terreno:</strong> {sec.terrain}</p>
-                                      <p className="text-red-400 text-[11px]"><strong>FC:</strong> {sec.heartRateZone}</p>
-                                    </div>
-                                  ))}
                                 </div>
-                              </div>
-                            )}
-                          </div>
-                        );
-                      })
+                              )}
+                            </div>
+                          );
+                        })
                     )}
                   </div>
                 </div>
@@ -1193,7 +971,7 @@ export default function CoachDashboard() {
                       <h3 className="text-sm font-bold text-emerald-400 uppercase tracking-wide flex items-center gap-2">
                         <Trophy className="h-4 w-4" /> 1. Detalhes da Prova, Localidade & Data
                       </h3>
-                      
+
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                         <div>
                           <label className="block text-xs text-slate-400 mb-1">Nome da Prova *</label>
@@ -1371,7 +1149,7 @@ export default function CoachDashboard() {
                         <span className="text-xs font-bold text-red-400 uppercase tracking-wider block flex items-center gap-1.5">
                           <Heart className="h-3.5 w-3.5" /> Frequência Cardíaca & Zonas
                         </span>
-                        
+
                         <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
                           <div>
                             <label className="block text-[11px] text-slate-400 mb-1">FC Repouso (bpm)</label>
@@ -1435,7 +1213,7 @@ export default function CoachDashboard() {
 
                       <div className="bg-slate-950 p-4 rounded-xl border border-slate-800 space-y-4">
                         <span className="text-xs font-bold text-emerald-400 uppercase tracking-wider block">Ritmo & Velocidade</span>
-                        
+
                         <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
                           <div>
                             <label className="block text-[11px] text-slate-400 mb-1">Ritmo Médio</label>
@@ -1495,7 +1273,7 @@ export default function CoachDashboard() {
                       <span className="text-xs uppercase tracking-widest text-emerald-400 font-bold">Relatório & Histórico (Supabase)</span>
                       <h2 className="text-xl font-bold text-white">Planos de Prova Ativos ({filteredRaces.length})</h2>
                     </div>
-                    
+
                     <div className="flex flex-wrap items-center gap-3">
                       <select
                         value={filterAthleteId}
@@ -1503,7 +1281,7 @@ export default function CoachDashboard() {
                         className="bg-slate-900 border border-slate-800 text-slate-200 text-xs rounded-xl px-3 py-2 focus:outline-none focus:border-emerald-500"
                       >
                         <option value="all">Filtrar por Atleta: Todos</option>
-                        {athletes.map(a => (
+                        {athletes.map((a) => (
                           <option key={a.id} value={a.id}>{a.full_name || a.name}</option>
                         ))}
                       </select>
@@ -1528,7 +1306,6 @@ export default function CoachDashboard() {
 
                       return (
                         <div key={race.id} id={`race-card-${race.id}`} className="bg-slate-900 border border-slate-800 rounded-2xl p-6 sm:p-8 space-y-6 shadow-xl print:bg-white print:text-black print:border-none print:shadow-none">
-                          
                           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-slate-800 pb-4 print:border-slate-300">
                             <div className="cursor-pointer flex-1" onClick={() => toggleRaceExpand(race.id)}>
                               <div className="flex items-center gap-2">
@@ -1540,6 +1317,9 @@ export default function CoachDashboard() {
                               <p className="text-xs text-slate-400 mt-1 flex flex-wrap items-center gap-4 print:text-slate-600">
                                 <span><MapPin className="inline h-3 w-3 mr-1 text-emerald-400" />{race.location} ({race.date})</span>
                                 <span><Mountain className="inline h-3 w-3 mr-1" />{race.distance} km • {race.elevation}m D+</span>
+                                {race.estimatedTotalTime && (
+                                  <span className="text-teal-300 font-medium"><Clock className="inline h-3 w-3 mr-1" />Tempo Est.: {race.estimatedTotalTime}</span>
+                                )}
                                 <span><Apple className="inline h-3 w-3 mr-1 text-emerald-400" />{race.targetCarbsPerHour}g HC/h</span>
                                 <span><Heart className="inline h-3 w-3 mr-1 text-red-400" />FC Máx {race.maxHeartRate} bpm</span>
                               </p>
@@ -1573,7 +1353,7 @@ export default function CoachDashboard() {
                             </div>
                           </div>
 
-                          {(isExpanded || window.matchMedia('print').matches) && (
+                          {(isExpanded || (typeof window !== 'undefined' && window.matchMedia('print').matches)) && (
                             <div className="space-y-6 animate-fadeIn">
                               {race.weatherEstimate && (
                                 <div className="bg-slate-950 p-4 rounded-xl border border-blue-500/30 print:border-slate-300 print:bg-slate-50 flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3">
@@ -1581,7 +1361,9 @@ export default function CoachDashboard() {
                                     <CloudSun className="h-6 w-6 text-blue-400" />
                                     <div>
                                       <span className="text-xs font-bold text-blue-400 uppercase tracking-wide block">Previsão Meteorológica Real em {race.location}</span>
-                                      <span className="text-xs text-slate-300 print:text-slate-700">Condição: <strong>{race.weatherEstimate.condition}</strong> • Vento: {race.weatherEstimate.wind} • Humidade: {race.weatherEstimate.humidity}</span>
+                                      <span className="text-xs text-slate-300 print:text-slate-700">
+                                        Condição: <strong>{race.weatherEstimate.condition}</strong> • Vento: {race.weatherEstimate.wind} • Humidade: {race.weatherEstimate.humidity}
+                                      </span>
                                     </div>
                                   </div>
                                   <div className="text-xs bg-blue-500/10 text-blue-300 border border-blue-500/20 px-3 py-1.5 rounded-lg print:bg-white print:border-slate-300">
@@ -1644,6 +1426,11 @@ export default function CoachDashboard() {
                                       {sec.sector}
                                     </span>
                                     <div className="text-xs text-slate-300 print:text-slate-800 font-medium">{sec.distanceKm}</div>
+                                    {sec.estimatedTimeFormatted && (
+                                      <div className="text-[11px] text-teal-300 font-semibold">
+                                        Duração troço: {sec.estimatedTimeFormatted} • Passagem: {sec.cumulativeTimeFormatted}
+                                      </div>
+                                    )}
 
                                     <div className="space-y-2 pt-2 border-t border-slate-900 print:border-slate-200 text-xs">
                                       <div>
