@@ -917,7 +917,7 @@ export default function CoachDashboard() {
     ? athletes.find((a) => a.id === activeAthleteRace.athleteId)?.full_name ||
       athletes.find((a) => a.id === activeAthleteRace.athleteId)?.name
     : undefined;
-
+     };
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 font-sans print:bg-white print:text-black">
       <nav className="border-b border-slate-800 bg-slate-900/90 backdrop-blur-md fixed top-0 w-full z-50 print:hidden">
