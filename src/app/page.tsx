@@ -33,14 +33,15 @@ import {
   CloudSun,
   Calendar,
   Printer,
-  Clock
+  Clock,
+  HardDrive
 } from 'lucide-react';
-import { supabase } from '../lib/supabase';
 import { Race } from '../types/trailx';
 import { buildRaceSectorsFromGPX } from '../lib/gpx-analyzer';
 import { parseActivityFiles } from '../lib/fit-analyzer';
 import { fetchWeatherEstimate } from '../lib/weather';
 import { generatePreRaceNutrition } from '../lib/nutrition';
+import { localStorageService, LocalAthlete } from '../lib/storage';
 
 export default function CoachDashboard() {
   const [view, setView] = useState<'public' | 'login' | 'coach'>('public');
@@ -52,8 +53,8 @@ export default function CoachDashboard() {
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const [coachProfile, setCoachProfile] = useState<{ id: string; full_name?: string } | null>(null);
-  const [athletes, setAthletes] = useState<any[]>([]);
-  const [selectedAthlete, setSelectedAthlete] = useState<any | null>(null);
+  const [athletes, setAthletes] = useState<LocalAthlete[]>([]);
+  const [selectedAthlete, setSelectedAthlete] = useState<LocalAthlete | null>(null);
   const [addingAthlete, setAddingAthlete] = useState(false);
 
   const [filterAthleteId, setFilterAthleteId] = useState<string>('all');
@@ -101,90 +102,23 @@ export default function CoachDashboard() {
   const [analyzingActivity, setAnalyzingActivity] = useState(false);
 
   useEffect(() => {
-    checkSession();
+    const existingSession = localStorageService.getCoachSession();
+    if (existingSession) {
+      enterLocalMode();
+    }
   }, []);
 
-  const checkSession = async () => {
-    try {
-      const { data: { session } } = await supabase.auth.getSession();
-      if (session?.user) {
-        await loadCoachProfile(session.user.id);
-      }
-    } catch (err) {
-      console.error('Erro ao verificar sessão:', err);
+  const enterLocalMode = () => {
+    const coach = localStorageService.loginLocal();
+    setCoachProfile(coach);
+    const loadedAthletes = localStorageService.getAthletes();
+    const loadedRaces = localStorageService.getRaces();
+    setAthletes(loadedAthletes);
+    setRaces(loadedRaces);
+    if (loadedAthletes.length > 0) {
+      setRaceForm((prev) => ({ ...prev, athleteId: prev.athleteId || loadedAthletes[0].id }));
     }
-  };
-
-  const loadCoachProfile = async (userId: string) => {
-    setLoading(true);
-    try {
-      const { data: profile } = await supabase
-        .from('profiles')
-        .select('*')
-        .eq('id', userId)
-        .maybeSingle();
-
-      setCoachProfile(profile || { id: userId, full_name: 'Treinador Principal' });
-      setView('coach');
-      await loadAthletes(userId);
-      await loadRaces(userId);
-    } catch (err) {
-      console.error('Erro ao carregar perfil:', err);
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const loadAthletes = async (coachId: string) => {
-    try {
-      const { data, error } = await supabase
-        .from('profiles')
-        .select('*')
-        .eq('coach_id', coachId)
-        .eq('role', 'athlete');
-
-      if (!error && data) {
-        setAthletes(data);
-        if (data.length > 0 && !raceForm.athleteId) {
-          setRaceForm((prev) => ({ ...prev, athleteId: data[0].id }));
-        }
-      }
-    } catch (err) {
-      console.error('Erro ao carregar atletas:', err);
-    }
-  };
-
-  const loadRaces = async (coachId: string) => {
-    try {
-      const { data, error } = await supabase
-        .from('races')
-        .select('*')
-        .eq('coach_id', coachId);
-
-      if (!error && data) {
-        const formattedRaces: Race[] = data.map((r: any) => ({
-          id: r.id,
-          name: r.name,
-          date: r.date,
-          location: r.location,
-          distance: r.distance,
-          elevation: r.elevation,
-          estimatedTotalTime: r.estimated_total_time,
-          athleteId: r.athlete_id,
-          targetCarbsPerHour: r.target_carbs_per_hour,
-          maxHeartRate: r.max_heart_rate,
-          restingHeartRate: r.resting_heart_rate,
-          gpxFileName: r.gpx_file_name,
-          weatherEstimate: r.weather_estimate,
-          preRaceNutrition: r.pre_race_nutrition,
-          athleteMetrics: r.athlete_metrics,
-          planSectors: r.plan_sectors || []
-        }));
-        setRaces(formattedRaces);
-      }
-    } catch (err) {
-      console.error('Erro ao carregar provas do Supabase:', err);
-    }
+    setView('coach');
   };
 
   const handleBirthDateChange = (dateString: string) => {
@@ -202,77 +136,60 @@ export default function CoachDashboard() {
     setNewAthlete((prev) => ({ ...prev, birthDate: dateString, age: calculatedAge }));
   };
 
-  const handleAddAthlete = async (e: React.FormEvent) => {
+  const handleAddAthlete = (e: React.FormEvent) => {
     e.preventDefault();
     if (!newAthlete.name || !coachProfile) return;
     setAddingAthlete(true);
 
     try {
-      const athleteId = crypto.randomUUID();
-      const { error } = await supabase.from('profiles').insert([
-        {
-          id: athleteId,
-          name: newAthlete.name,
-          full_name: newAthlete.name,
-          email: newAthlete.email || null,
-          phone: newAthlete.phone || null,
-          birth_date: newAthlete.birthDate || null,
-          age: newAthlete.age ? parseInt(newAthlete.age) : null,
-          gender: newAthlete.gender,
-          weight: newAthlete.weight ? parseFloat(newAthlete.weight) : null,
-          role: 'athlete',
-          coach_id: coachProfile.id
-        }
-      ]);
+      const athlete: LocalAthlete = {
+        id: crypto.randomUUID(),
+        name: newAthlete.name,
+        full_name: newAthlete.name,
+        email: newAthlete.email || null,
+        phone: newAthlete.phone || null,
+        birth_date: newAthlete.birthDate || null,
+        age: newAthlete.age ? parseInt(newAthlete.age) : null,
+        gender: newAthlete.gender,
+        weight: newAthlete.weight ? parseFloat(newAthlete.weight) : null,
+        role: 'athlete',
+        coach_id: coachProfile.id
+      };
 
-      if (error) throw error;
-
+      const updated = localStorageService.saveAthlete(athlete);
+      setAthletes(updated);
+      if (!raceForm.athleteId) {
+        setRaceForm((prev) => ({ ...prev, athleteId: athlete.id }));
+      }
       setNewAthlete({ name: '', email: '', phone: '', birthDate: '', age: '', gender: 'Masculino', weight: '' });
-      await loadAthletes(coachProfile.id);
       setActiveTab('athletes-list');
-    } catch (err: any) {
-      alert('Erro ao guardar atleta no Supabase: ' + (err.message || 'Verifique as políticas RLS.'));
     } finally {
       setAddingAthlete(false);
     }
   };
 
-  const handleDeleteAthlete = async (athleteId: string) => {
-    if (!confirm('Tem a certeza que deseja remover este atleta do Supabase?')) return;
-    try {
-      const { error } = await supabase.from('profiles').delete().eq('id', athleteId);
-      if (error) throw error;
-
-      if (coachProfile) await loadAthletes(coachProfile.id);
-      if (selectedAthlete?.id === athleteId) {
-        setSelectedAthlete(null);
-        setActiveTab('athletes-list');
-      }
-    } catch (err: any) {
-      alert('Erro ao apagar atleta: ' + (err.message || 'Verifique as permissões.'));
+  const handleDeleteAthlete = (athleteId: string) => {
+    if (!confirm('Tem a certeza que deseja remover este atleta?')) return;
+    const updated = localStorageService.deleteAthlete(athleteId);
+    setAthletes(updated);
+    if (selectedAthlete?.id === athleteId) {
+      setSelectedAthlete(null);
+      setActiveTab('athletes-list');
     }
   };
 
-  const handleLogin = async (e: React.FormEvent) => {
+  const handleLogin = (e: React.FormEvent) => {
     e.preventDefault();
     setLoading(true);
     setErrorMessage(null);
-
-    try {
-      const { data: authData, error } = await supabase.auth.signInWithPassword({ email, password });
-      if (error) throw error;
-      if (authData?.user) {
-        await loadCoachProfile(authData.user.id);
-      }
-    } catch (err: any) {
-      setErrorMessage(err.message || 'Erro ao efetuar login.');
-    } finally {
+    setTimeout(() => {
       setLoading(false);
-    }
+      enterLocalMode();
+    }, 250);
   };
 
-  const handleLogout = async () => {
-    await supabase.auth.signOut();
+  const handleLogout = () => {
+    localStorageService.logoutLocal();
     setCoachProfile(null);
     setView('public');
   };
@@ -345,63 +262,43 @@ export default function CoachDashboard() {
     });
 
     const assignedAth = athletes.find((a) => a.id === targetAthleteId);
-    const athWeight = assignedAth?.weight ? parseFloat(assignedAth.weight) : 70;
+    const athWeight = assignedAth?.weight ? Number(assignedAth.weight) : 70;
     const preRaceNutrition = generatePreRaceNutrition(athWeight);
     const weatherEstimate = await fetchWeatherEstimate(raceForm.location, raceForm.date);
 
-    const athleteMetrics = {
-      weeklyKm: raceForm.weeklyKm,
-      weeklyHours: raceForm.weeklyHours,
-      weeklyDPlus: raceForm.weeklyDPlus,
-      lthr: raceForm.lthr,
-      flatPace: raceForm.flatPace,
-      uphillPace: raceForm.uphillPace,
-      downhillPace: raceForm.downhillPace
-    };
-
-    const racePayload = {
+    const newRace: Race = {
+      id: editingRaceId || crypto.randomUUID(),
       name: raceForm.name,
       date: raceForm.date,
       location: raceForm.location,
       distance: dist,
       elevation: elev,
-      estimated_total_time: totalEstimatedTime,
-      athlete_id: targetAthleteId,
-      coach_id: coachProfile.id,
-      target_carbs_per_hour: carbs,
-      max_heart_rate: maxHR,
-      resting_heart_rate: restHR,
-      gpx_file_name: gpxFile ? gpxFile.name : null,
-      weather_estimate: weatherEstimate,
-      pre_race_nutrition: preRaceNutrition,
-      athlete_metrics: athleteMetrics,
-      plan_sectors: planSectors
+      estimatedTotalTime: totalEstimatedTime,
+      athleteId: targetAthleteId,
+      targetCarbsPerHour: carbs,
+      maxHeartRate: maxHR,
+      restingHeartRate: restHR,
+      gpxFileName: gpxFile ? gpxFile.name : null,
+      weatherEstimate,
+      preRaceNutrition,
+      athleteMetrics: {
+        weeklyKm: raceForm.weeklyKm,
+        weeklyHours: raceForm.weeklyHours,
+        weeklyDPlus: raceForm.weeklyDPlus,
+        lthr: raceForm.lthr,
+        flatPace: raceForm.flatPace,
+        uphillPace: raceForm.uphillPace,
+        downhillPace: raceForm.downhillPace
+      },
+      planSectors
     };
 
-    try {
-      if (editingRaceId) {
-        const { error } = await supabase
-          .from('races')
-          .update(racePayload)
-          .eq('id', editingRaceId);
-
-        if (error) throw error;
-        setEditingRaceId(null);
-      } else {
-        const { error } = await supabase
-          .from('races')
-          .insert([{ id: crypto.randomUUID(), ...racePayload }]);
-
-        if (error) throw error;
-      }
-
-      await loadRaces(coachProfile.id);
-      setGpxFile(null);
-      setActivityFiles([]);
-      setActiveTab('races-list');
-    } catch (err: any) {
-      alert('Erro ao guardar plano de prova no Supabase: ' + (err.message || 'Verifique se a tabela races existe com as colunas corretas.'));
-    }
+    const updatedRaces = localStorageService.saveRace(newRace);
+    setRaces(updatedRaces);
+    setEditingRaceId(null);
+    setGpxFile(null);
+    setActivityFiles([]);
+    setActiveTab('races-list');
   };
 
   const handleEditRace = (race: Race) => {
@@ -428,15 +325,10 @@ export default function CoachDashboard() {
     setActiveTab('new-race');
   };
 
-  const handleDeleteRace = async (id: string) => {
-    if (!confirm('Tem a certeza que deseja eliminar este plano de prova do Supabase?')) return;
-    try {
-      const { error } = await supabase.from('races').delete().eq('id', id);
-      if (error) throw error;
-      if (coachProfile) await loadRaces(coachProfile.id);
-    } catch (err: any) {
-      alert('Erro ao apagar prova: ' + (err.message || 'Verifique as permissões.'));
-    }
+  const handleDeleteRace = (id: string) => {
+    if (!confirm('Tem a certeza que deseja eliminar este plano de prova?')) return;
+    const updated = localStorageService.deleteRace(id);
+    setRaces(updated);
   };
 
   const toggleRaceExpand = (raceId: string) => {
@@ -478,11 +370,15 @@ export default function CoachDashboard() {
             </span>
           </div>
 
-          <div className="flex items-center gap-4">
+          <div className="flex items-center gap-3">
+            <span className="hidden md:flex items-center gap-1.5 text-[11px] bg-amber-500/10 text-amber-300 border border-amber-500/20 px-2.5 py-1 rounded-full">
+              <HardDrive className="h-3 w-3" /> Modo Local Ativo
+            </span>
+
             {coachProfile ? (
               <div className="flex items-center gap-3">
                 <span className="text-xs text-slate-400 hidden sm:inline">
-                  Treinador: <strong className="text-slate-200">{coachProfile.full_name || 'Treinador'}</strong>
+                  <strong className="text-slate-200">{coachProfile.full_name}</strong>
                 </span>
                 <button
                   onClick={handleLogout}
@@ -493,10 +389,10 @@ export default function CoachDashboard() {
               </div>
             ) : (
               <button
-                onClick={() => setView('login')}
+                onClick={enterLocalMode}
                 className="flex items-center gap-2 px-4 py-2 text-sm font-semibold text-slate-950 bg-emerald-400 hover:bg-emerald-300 rounded-xl shadow-lg transition-all"
               >
-                <LogIn className="h-4 w-4" /> Entrar
+                <LogIn className="h-4 w-4" /> Entrar no Painel
               </button>
             )}
           </div>
@@ -505,7 +401,7 @@ export default function CoachDashboard() {
 
       <main className="pt-24 pb-16 px-4 max-w-7xl mx-auto print:p-0">
         {view === 'public' && (
-          <div className="space-y-16 py-12 text-center max-w-3xl mx-auto">
+          <div className="space-y-12 py-12 text-center max-w-3xl mx-auto">
             <span className="px-3 py-1 bg-emerald-500/10 border border-emerald-500/20 text-emerald-400 text-xs font-semibold rounded-full">
               Plataforma Exclusiva para Treinadores de Trail
             </span>
@@ -513,14 +409,20 @@ export default function CoachDashboard() {
               Planos de Prova, Nutrição e Ritmos Cardíacos
             </h1>
             <p className="text-slate-400 text-base sm:text-lg">
-              Faça a gestão dos seus atletas com questionário avançado, análise de ficheiros .fit / .gz e estratégias de GPX.
+              Faça a gestão dos seus atletas com análise de ficheiros .fit / .gz, estratégias de GPX e planos nutricionais.
             </p>
-            <div className="flex justify-center gap-4 pt-4">
+            <div className="flex flex-wrap justify-center gap-4 pt-4">
               <button
-                onClick={() => setView('login')}
+                onClick={enterLocalMode}
                 className="px-6 py-3 bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold rounded-xl flex items-center gap-2 transition-all shadow-lg"
               >
-                Aceder ao Painel de Treinador <LogIn className="h-4 w-4" />
+                Entrar em Modo Local (Testar Agora) <HardDrive className="h-4 w-4" />
+              </button>
+              <button
+                onClick={() => setView('login')}
+                className="px-6 py-3 bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold rounded-xl flex items-center gap-2 transition-all"
+              >
+                Ecrã de Login <LogIn className="h-4 w-4" />
               </button>
             </div>
           </div>
@@ -535,7 +437,7 @@ export default function CoachDashboard() {
 
               <div className="text-center mb-6">
                 <h2 className="text-2xl font-bold text-white">Login de Treinador</h2>
-                <p className="text-xs text-slate-400 mt-1">Insira as suas credenciais</p>
+                <p className="text-xs text-amber-300 mt-1">Supabase em pausa — o acesso entra em Modo Local</p>
               </div>
 
               {errorMessage && (
@@ -551,7 +453,6 @@ export default function CoachDashboard() {
                     <Mail className="absolute left-3 top-3 h-4 w-4 text-slate-500" />
                     <input
                       type="email"
-                      required
                       value={email}
                       onChange={(e) => setEmail(e.target.value)}
                       className="w-full bg-slate-950 border border-slate-800 rounded-xl pl-9 pr-4 py-2 text-sm text-white focus:outline-none focus:border-emerald-500"
@@ -566,7 +467,6 @@ export default function CoachDashboard() {
                     <Lock className="absolute left-3 top-3 h-4 w-4 text-slate-500" />
                     <input
                       type="password"
-                      required
                       value={password}
                       onChange={(e) => setPassword(e.target.value)}
                       className="w-full bg-slate-950 border border-slate-800 rounded-xl pl-9 pr-4 py-2 text-sm text-white focus:outline-none focus:border-emerald-500"
@@ -581,7 +481,7 @@ export default function CoachDashboard() {
                   className="w-full py-2.5 bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold rounded-xl flex items-center justify-center gap-2 transition-all shadow-lg"
                 >
                   {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <UserCheck className="h-4 w-4" />}
-                  Entrar
+                  Entrar em Modo Local
                 </button>
               </form>
             </div>
@@ -660,7 +560,7 @@ export default function CoachDashboard() {
                         onClick={() => handleDeleteAthlete(selectedAthlete.id)}
                         className="px-4 py-2 bg-red-500/10 hover:bg-red-500/20 text-red-400 rounded-xl text-xs font-semibold flex items-center gap-2 transition-all self-start sm:self-auto print:hidden"
                       >
-                        <Trash2 className="h-4 w-4" /> Eliminar Atleta do Supabase
+                        <Trash2 className="h-4 w-4" /> Eliminar Atleta
                       </button>
                     </div>
 
@@ -809,7 +709,7 @@ export default function CoachDashboard() {
                 <div className="bg-slate-900 border border-slate-800 p-6 sm:p-8 rounded-2xl space-y-6 shadow-xl">
                   <div className="flex items-center justify-between border-b border-slate-800 pb-4">
                     <div>
-                      <span className="text-xs uppercase tracking-widest text-emerald-400 font-bold">Gestão de Equipa (Supabase)</span>
+                      <span className="text-xs uppercase tracking-widest text-emerald-400 font-bold">Gestão de Equipa (Local)</span>
                       <h2 className="text-xl font-bold text-white">Lista de Atletas ({athletes.length})</h2>
                     </div>
                     <button
@@ -822,7 +722,7 @@ export default function CoachDashboard() {
 
                   {athletes.length === 0 ? (
                     <div className="p-12 text-center text-slate-500 text-xs italic">
-                      Ainda não tem atletas registados na base de dados. Use o menu para adicionar.
+                      Ainda não tem atletas registados. Use o menu para adicionar.
                     </div>
                   ) : (
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -854,7 +754,7 @@ export default function CoachDashboard() {
                 <div className="bg-slate-900 border border-slate-800 p-6 sm:p-8 rounded-2xl space-y-6 shadow-xl max-w-2xl mx-auto">
                   <div className="flex items-center justify-between border-b border-slate-800 pb-4">
                     <div>
-                      <span className="text-xs uppercase tracking-widest text-emerald-400 font-bold">Novo Registo (Supabase)</span>
+                      <span className="text-xs uppercase tracking-widest text-emerald-400 font-bold">Novo Registo (Local)</span>
                       <h2 className="text-xl font-bold text-white">Registar Novo Atleta</h2>
                     </div>
                     <button onClick={() => setActiveTab('athletes-list')} className="text-xs text-slate-400 hover:text-white">← Voltar</button>
@@ -866,7 +766,7 @@ export default function CoachDashboard() {
                       <input
                         type="text"
                         required
-                        placeholder="ex: João Silva"
+                        placeholder="ex: Maria Costa"
                         value={newAthlete.name}
                         onChange={(e) => setNewAthlete({ ...newAthlete, name: e.target.value })}
                         className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-sm text-white focus:outline-none focus:border-emerald-500"
@@ -948,7 +848,7 @@ export default function CoachDashboard() {
                       className="w-full bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold py-3 rounded-xl text-xs flex items-center justify-center gap-2 transition-all shadow-lg"
                     >
                       {addingAthlete ? <Loader2 className="h-4 w-4 animate-spin" /> : <UserPlus className="h-4 w-4" />}
-                      Gravar Atleta no Supabase
+                      Gravar Atleta Localmente
                     </button>
                   </form>
                 </div>
@@ -1260,7 +1160,7 @@ export default function CoachDashboard() {
                       className="w-full bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold py-3.5 rounded-xl text-xs transition-all flex items-center justify-center gap-2 shadow-lg"
                     >
                       <Sparkles className="h-4 w-4" />
-                      {editingRaceId ? 'Guardar Alterações da Prova' : 'Gravar Plano no Supabase'}
+                      {editingRaceId ? 'Guardar Alterações da Prova' : 'Gravar Plano Localmente'}
                     </button>
                   </form>
                 </div>
@@ -1270,7 +1170,7 @@ export default function CoachDashboard() {
                 <div className="space-y-6">
                   <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 border-b border-slate-800 pb-4 print:hidden">
                     <div>
-                      <span className="text-xs uppercase tracking-widest text-emerald-400 font-bold">Relatório & Histórico (Supabase)</span>
+                      <span className="text-xs uppercase tracking-widest text-emerald-400 font-bold">Relatório & Histórico (Local)</span>
                       <h2 className="text-xl font-bold text-white">Planos de Prova Ativos ({filteredRaces.length})</h2>
                     </div>
 
@@ -1297,7 +1197,7 @@ export default function CoachDashboard() {
 
                   {filteredRaces.length === 0 ? (
                     <div className="bg-slate-900 border border-slate-800 p-12 rounded-2xl text-center text-slate-500 text-xs">
-                      Nenhuma prova encontrada para o filtro selecionado na base de dados.
+                      Nenhuma prova encontrada para o filtro selecionado. Clique em "Nova Prova" para testar.
                     </div>
                   ) : (
                     filteredRaces.map((race) => {
