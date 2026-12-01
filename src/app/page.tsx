@@ -135,7 +135,7 @@ export function getSectorNutritionForRace(race: Race, sector: any, sectorIndex: 
   const tempMaxCelsius = extractTempMaxCelsius(race.weatherEstimate?.tempMax);
   const conditionText = `${race.weatherEstimate?.condition || ''} ${race.weatherEstimate?.humidity || ''}`.toLowerCase();
   const isHotOrHumid =
-    isHotOrHumid: isHotOrHumid || (sectorIndex >= 2 && (tempMaxCelsius ?? 18) >= 21),
+    (tempMaxCelsius !== undefined && tempMaxCelsius >= 24) ||
     conditionText.includes('calor') ||
     conditionText.includes('quente') ||
     conditionText.includes('húmid') ||
@@ -145,7 +145,7 @@ export function getSectorNutritionForRace(race: Race, sector: any, sectorIndex: 
     durationMinutes,
     carbsPerHour: race.targetCarbsPerHour || 60,
     tempMaxCelsius,
-    isHotOrHumid: isHotOrHumid || sectorIndex >= 2 && (tempMaxCelsius ?? 18) >= 21,
+    isHotOrHumid: isHotOrHumid || (sectorIndex >= 2 && (tempMaxCelsius ?? 18) >= 21),
   });
 }
 
