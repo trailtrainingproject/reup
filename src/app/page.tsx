@@ -102,6 +102,7 @@ export default function CoachDashboard() {
     'athletes-list' | 'new-athlete' | 'athlete-profile' | 'races-list' | 'new-race' | 'lactate'
   >('athletes-list');
 
+  // Vista simplificada do atleta para uma prova específica
   const [athleteModeRaceId, setAthleteModeRaceId] = useState<string | null>(null);
 
   const [useSupabase, setUseSupabase] = useState(false);
@@ -165,6 +166,7 @@ export default function CoachDashboard() {
   const [fitDiagnostics, setFitDiagnostics] = useState<ParsedFileDiagnostic[]>([]);
   const [analyzingActivity, setAnalyzingActivity] = useState(false);
 
+  // Estado do Módulo de Lactato + Histórico
   const [lactateAthleteId, setLactateAthleteId] = useState<string>('');
   const [lactateTestType, setLactateTestType] = useState<'campo_subida' | 'pista' | 'passadeira' | 'estimado'>('campo_subida');
   const [lactateStages, setLactateStages] = useState<LactateStage[]>([
@@ -715,6 +717,7 @@ export default function CoachDashboard() {
     });
   };
 
+  // Lógica de Lactato
   const lactateResult: LactateAnalysisResult = analyzeLactateCurve(lactateStages);
 
   const handleAddLactateStage = () => {
@@ -1078,6 +1081,7 @@ export default function CoachDashboard() {
             </div>
 
             <div className="md:col-span-3 space-y-6">
+              {/* MÓDULO DE LACTATO + HISTÓRICO */}
               {activeTab === 'lactate' && (
                 <div className="bg-slate-900 border border-slate-800 p-6 sm:p-8 rounded-2xl space-y-6 shadow-xl">
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-slate-800 pb-4">
@@ -1324,6 +1328,7 @@ export default function CoachDashboard() {
                 </div>
               )}
 
+              {/* PERFIL DO ATLETA */}
               {activeTab === 'athlete-profile' && selectedAthlete ? (
                 <div className="space-y-6">
                   <div className="bg-slate-900 border border-slate-800 p-6 sm:p-8 rounded-2xl space-y-6 shadow-xl">
@@ -1460,6 +1465,7 @@ export default function CoachDashboard() {
                 </div>
               ) : null}
 
+              {/* LISTA DE ATLETAS */}
               {activeTab === 'athletes-list' && (
                 <div className="bg-slate-900 border border-slate-800 p-6 sm:p-8 rounded-2xl space-y-6 shadow-xl">
                   <div className="flex items-center justify-between border-b border-slate-800 pb-4">
@@ -1477,7 +1483,7 @@ export default function CoachDashboard() {
 
                   {athletes.length === 0 ? (
                     <div className="p-12 text-center text-slate-500 text-xs italic">
-                      Ainda não tem atletas registados. Clique em &quot;Adicionar Atleta&quot; para começar.
+                      Ainda não tem atletas registados. Clique em "Adicionar Atleta" para começar.
                     </div>
                   ) : (
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -1505,6 +1511,7 @@ export default function CoachDashboard() {
                 </div>
               )}
 
+              {/* NOVO ATLETA */}
               {activeTab === 'new-athlete' && (
                 <div className="bg-slate-900 border border-slate-800 p-6 sm:p-8 rounded-2xl space-y-6 shadow-xl max-w-2xl mx-auto">
                   <div className="flex items-center justify-between border-b border-slate-800 pb-4">
@@ -1609,6 +1616,7 @@ export default function CoachDashboard() {
                 </div>
               )}
 
+              {/* CRIAR / EDITAR PROVA */}
               {activeTab === 'new-race' && (
                 <div className="bg-slate-900 border border-slate-800 p-6 sm:p-8 rounded-2xl space-y-8 shadow-xl">
                   <div className="flex items-center justify-between border-b border-slate-800 pb-4">
@@ -1741,6 +1749,7 @@ export default function CoachDashboard() {
                       </div>
                     </div>
 
+                    {/* Secção 2: .FIT / .GZ + Diagnóstico */}
                     <div className="bg-slate-950 p-5 rounded-2xl border border-emerald-500/30 space-y-4">
                       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                         <div>
@@ -1815,6 +1824,7 @@ export default function CoachDashboard() {
                       )}
                     </div>
 
+                    {/* Secção 3: Métricas Fisiológicas & Limiares */}
                     <div className="space-y-6 pt-2">
                       <h3 className="text-sm font-bold text-emerald-400 uppercase tracking-wide flex items-center gap-2 border-t border-slate-800 pt-6">
                         <Activity className="h-4 w-4" /> 3. Perfil Fisiológico, Lactato & Ritmos
@@ -1908,6 +1918,7 @@ export default function CoachDashboard() {
                 </div>
               )}
 
+              {/* LISTA DE PROVAS + VISTA ATLETA + MATERIAL + DROP BAGS + PÓS-PROVA */}
               {activeTab === 'races-list' && (
                 <div className="space-y-6">
                   <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 border-b border-slate-800 pb-4 print:hidden">
@@ -1939,7 +1950,7 @@ export default function CoachDashboard() {
 
                   {filteredRaces.length === 0 ? (
                     <div className="bg-slate-900 border border-slate-800 p-12 rounded-2xl text-center text-slate-500 text-xs">
-                      Nenhuma prova encontrada. Clique em &quot;Nova Prova&quot; para criar o primeiro guião.
+                      Nenhuma prova encontrada. Clique em "Nova Prova" para criar o primeiro guião.
                     </div>
                   ) : (
                     filteredRaces.map((race) => {
