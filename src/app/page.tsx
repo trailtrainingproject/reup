@@ -2122,7 +2122,6 @@ export default function CoachDashboard() {
           </div>
         ) : null}
       </main>
-      </main>
     </div>
   );
 }
