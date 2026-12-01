@@ -36,9 +36,32 @@ export interface AthleteMetrics {
   weeklyHours: string;
   weeklyDPlus: string;
   lthr: string;
+  lt1Hr?: string;
+  lt2Hr?: string;
   flatPace: string;
   uphillPace: string;
   downhillPace: string;
+}
+
+export interface GearChecklistItem {
+  id: string;
+  item: string;
+  checked: boolean;
+}
+
+export interface DropBagItem {
+  id: string;
+  km: number;
+  stationName: string;
+  itemsToLeave: string;
+}
+
+export interface PostRaceReview {
+  actualTotalTime: string;
+  stomachRating: number; // 1 a 5
+  legsRating: number;    // 1 a 5
+  pacingRating: number;  // 1 a 5
+  notes: string;
 }
 
 export interface Race {
@@ -48,6 +71,7 @@ export interface Race {
   location: string;
   distance: number;
   elevation: number;
+  checkpointKms?: number[];
   estimatedTotalTime?: string;
   gpxFileName?: string | null;
   athleteId: string;
@@ -58,4 +82,7 @@ export interface Race {
   preRaceNutrition?: PreRaceNutrition;
   athleteMetrics?: AthleteMetrics;
   planSectors: RacePlanSector[];
+  gearChecklist?: GearChecklistItem[];
+  dropBags?: DropBagItem[];
+  postRaceReview?: PostRaceReview;
 }
