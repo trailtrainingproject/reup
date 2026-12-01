@@ -2,7 +2,7 @@
 
 export const dynamic = 'force-dynamic';
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import {
   Mountain,
   Trophy,
@@ -28,6 +28,7 @@ import {
   ChevronDown,
   FileSpreadsheet,
   CheckCircle2,
+  AlertCircle,
   Zap,
   Heart,
   CloudSun,
@@ -38,16 +39,33 @@ import {
   FlaskConical,
   Flag,
   Backpack,
-  ClipboardCheck
+  ClipboardCheck,
+  Smartphone
 } from 'lucide-react';
 import { supabase } from '../lib/supabase';
 import { Race, GearChecklistItem, DropBagItem } from '../types/trailx';
 import { analyzeGPX, buildRaceSectorsFromGPX } from '../lib/gpx-analyzer';
-import { parseActivityFiles } from '../lib/fit-analyzer';
+import { parseActivityFiles, ParsedFileDiagnostic } from '../lib/fit-analyzer';
 import { fetchWeatherEstimate } from '../lib/weather';
 import { generatePreRaceNutrition } from '../lib/nutrition';
 import { analyzeLactateCurve, LactateStage, LactateAnalysisResult } from '../lib/lactate';
 import { localStorageService, LocalAthlete } from '../lib/storage';
+import AthleteRaceView from '../components/AthleteRaceView';
+
+export interface SavedLactateTest {
+  id: string;
+  athlete_id: string;
+  test_date: string;
+  test_type: 'campo_subida' | 'pista' | 'passadeira' | 'estimado';
+  stages: LactateStage[];
+  lt1_hr: number | null;
+  lt1_pace: string | null;
+  lt1_lactate: number | null;
+  lt2_hr: number | null;
+  lt2_pace: string | null;
+  lt2_lactate: number | null;
+  notes?: string | null;
+}
 
 const DEFAULT_GEAR: GearChecklistItem[] = [
   { id: 'g1', item: 'Mochila / colete de hidratação + reservatórios', checked: false },
@@ -57,11 +75,35 @@ const DEFAULT_GEAR: GearChecklistItem[] = [
   { id: 'g5', item: 'Telemóvel carregado com track GPX e contacto emergência', checked: false },
 ];
 
+const LACTATE_LOCAL_KEY = 'trailx_local_lactate_tests_v1';
+
+function getLocalLactateTests(): SavedLactateTest[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = localStorage.getItem(LACTATE_LOCAL_KEY);
+    return raw ? JSON.parse(raw) : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveLocalLactateTest(test: SavedLactateTest): SavedLactateTest[] {
+  const current = getLocalLactateTests();
+  const updated = [test, ...current];
+  if (typeof window !== 'undefined') {
+    localStorage.setItem(LACTATE_LOCAL_KEY, JSON.stringify(updated));
+  }
+  return updated;
+}
+
 export default function CoachDashboard() {
   const [view, setView] = useState<'public' | 'login' | 'coach'>('public');
   const [activeTab, setActiveTab] = useState<
     'athletes-list' | 'new-athlete' | 'athlete-profile' | 'races-list' | 'new-race' | 'lactate'
   >('athletes-list');
+
+  // Vista simplificada do atleta para uma prova específica
+  const [athleteModeRaceId, setAthleteModeRaceId] = useState<string | null>(null);
 
   const [useSupabase, setUseSupabase] = useState(false);
   const [email, setEmail] = useState('');
@@ -121,9 +163,10 @@ export default function CoachDashboard() {
   const [gpxSummaryMsg, setGpxSummaryMsg] = useState<string | null>(null);
   const [activityFiles, setActivityFiles] = useState<File[]>([]);
   const [fitSummaryMsg, setFitSummaryMsg] = useState<string | null>(null);
+  const [fitDiagnostics, setFitDiagnostics] = useState<ParsedFileDiagnostic[]>([]);
   const [analyzingActivity, setAnalyzingActivity] = useState(false);
 
-  // Estado do Módulo de Lactato
+  // Estado do Módulo de Lactato + Histórico
   const [lactateAthleteId, setLactateAthleteId] = useState<string>('');
   const [lactateTestType, setLactateTestType] = useState<'campo_subida' | 'pista' | 'passadeira' | 'estimado'>('campo_subida');
   const [lactateStages, setLactateStages] = useState<LactateStage[]>([
@@ -140,106 +183,60 @@ export default function CoachDashboard() {
     rpe: '9'
   });
   const [lactateSavedMsg, setLactateSavedMsg] = useState<string | null>(null);
+  const [lactateHistory, setLactateHistory] = useState<SavedLactateTest[]>([]);
 
-  useEffect(() => {
-    initApp();
-  }, []);
-
-  const initApp = async () => {
-    try {
-      const { data: { session } } = await supabase.auth.getSession();
-      if (session?.user) {
-        await loadFromSupabase(session.user.id, session.user.email || 'Treinador');
+  const loadLactateHistoryForAthlete = useCallback(
+    async (athleteId: string, coachId?: string, onlineMode?: boolean) => {
+      if (!athleteId) {
+        setLactateHistory([]);
         return;
       }
-    } catch {
-      // Fallback para modo local
-    }
 
-    const existingLocal = localStorageService.getCoachSession();
-    if (existingLocal) {
-      enterLocalMode();
-    }
-  };
+      const localMatches = getLocalLactateTests()
+        .filter((t) => t.athlete_id === athleteId)
+        .sort((a, b) => (a.test_date < b.test_date ? 1 : -1));
 
-  const loadFromSupabase = async (userId: string, userEmail: string) => {
-    setLoading(true);
-    try {
-      const { data: profile } = await supabase
-        .from('profiles')
-        .select('*')
-        .eq('id', userId)
-        .maybeSingle();
+      if (onlineMode && coachId) {
+        try {
+          const { data, error } = await supabase
+            .from('lactate_tests')
+            .select('*')
+            .eq('athlete_id', athleteId)
+            .eq('coach_id', coachId)
+            .order('test_date', { ascending: false })
+            .order('created_at', { ascending: false });
 
-      const coach = profile || { id: userId, full_name: userEmail };
-      setCoachProfile(coach);
-      setUseSupabase(true);
-      setView('coach');
-
-      const { data: athData } = await supabase
-        .from('profiles')
-        .select('*')
-        .eq('coach_id', userId)
-        .eq('role', 'athlete');
-
-      const loadedAthletes: LocalAthlete[] = (athData || []).map((a: any) => ({
-        id: a.id,
-        name: a.full_name || a.name || 'Atleta',
-        full_name: a.full_name || a.name || 'Atleta',
-        email: a.email,
-        phone: a.phone,
-        birth_date: a.birth_date,
-        age: a.age,
-        gender: a.gender || 'Masculino',
-        weight: a.weight ? Number(a.weight) : null,
-        role: 'athlete',
-        coach_id: a.coach_id,
-      }));
-
-      setAthletes(loadedAthletes);
-      if (loadedAthletes.length > 0) {
-        setRaceForm((prev) => ({ ...prev, athleteId: prev.athleteId || loadedAthletes[0].id }));
-        setLactateAthleteId((prev) => prev || loadedAthletes[0].id);
+          if (!error && data) {
+            const mapped: SavedLactateTest[] = data.map((row: any) => ({
+              id: row.id,
+              athlete_id: row.athlete_id,
+              test_date: row.test_date || new Date().toISOString().split('T')[0],
+              test_type: row.test_type || 'campo_subida',
+              stages: Array.isArray(row.stages) ? row.stages : [],
+              lt1_hr: row.lt1_hr ?? null,
+              lt1_pace: row.lt1_pace ?? null,
+              lt1_lactate: row.lt1_lactate != null ? Number(row.lt1_lactate) : null,
+              lt2_hr: row.lt2_hr ?? null,
+              lt2_pace: row.lt2_pace ?? null,
+              lt2_lactate: row.lt2_lactate != null ? Number(row.lt2_lactate) : null,
+              notes: row.notes ?? null,
+            }));
+            setLactateHistory(mapped);
+            return;
+          }
+        } catch {
+          // Usa histórico local se falhar
+        }
       }
 
-      const { data: raceData } = await supabase
-        .from('races')
-        .select('*')
-        .eq('coach_id', userId);
+      setLactateHistory(localMatches);
+    },
+    []
+  );
 
-      const formattedRaces: Race[] = (raceData || []).map((r: any) => ({
-        id: r.id,
-        name: r.name,
-        date: r.date,
-        location: r.location,
-        distance: Number(r.distance),
-        elevation: Number(r.elevation || 0),
-        checkpointKms: r.checkpoint_kms || [],
-        estimatedTotalTime: r.estimated_total_time,
-        athleteId: r.athlete_id,
-        targetCarbsPerHour: Number(r.target_carbs_per_hour || 60),
-        maxHeartRate: Number(r.max_heart_rate || 185),
-        restingHeartRate: Number(r.resting_heart_rate || 50),
-        gpxFileName: r.gpx_file_name,
-        weatherEstimate: r.weather_estimate,
-        preRaceNutrition: r.pre_race_nutrition,
-        athleteMetrics: r.athlete_metrics,
-        planSectors: r.plan_sectors || [],
-        gearChecklist: r.gear_checklist || DEFAULT_GEAR,
-        dropBags: r.drop_bags || [],
-        postRaceReview: r.post_race_review,
-      }));
-      setRaces(formattedRaces);
-    } catch (err) {
-      console.error('Erro ao ler Supabase, a alternar para modo local:', err);
-      enterLocalMode();
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const enterLocalMode = () => {
+  const enterLocalMode = useCallback(() => {
     setUseSupabase(false);
+    setAthleteModeRaceId(null);
     const coach = localStorageService.loginLocal();
     setCoachProfile(coach);
     const loadedAthletes = localStorageService.getAthletes();
@@ -251,11 +248,119 @@ export default function CoachDashboard() {
     setAthletes(loadedAthletes);
     setRaces(loadedRaces);
     if (loadedAthletes.length > 0) {
-      setRaceForm((prev) => ({ ...prev, athleteId: prev.athleteId || loadedAthletes[0].id }));
-      setLactateAthleteId((prev) => prev || loadedAthletes[0].id);
+      const firstId = loadedAthletes[0].id;
+      setRaceForm((prev) => ({ ...prev, athleteId: prev.athleteId || firstId }));
+      setLactateAthleteId((prev) => prev || firstId);
     }
     setView('coach');
-  };
+  }, []);
+
+  const loadFromSupabase = useCallback(
+    async (userId: string, userEmail: string) => {
+      setLoading(true);
+      setAthleteModeRaceId(null);
+      try {
+        const { data: profile } = await supabase
+          .from('profiles')
+          .select('*')
+          .eq('id', userId)
+          .maybeSingle();
+
+        const coach = profile || { id: userId, full_name: userEmail };
+        setCoachProfile(coach);
+        setUseSupabase(true);
+        setView('coach');
+
+        const { data: athData } = await supabase
+          .from('profiles')
+          .select('*')
+          .eq('coach_id', userId)
+          .eq('role', 'athlete');
+
+        const loadedAthletes: LocalAthlete[] = (athData || []).map((a: any) => ({
+          id: a.id,
+          name: a.full_name || a.name || 'Atleta',
+          full_name: a.full_name || a.name || 'Atleta',
+          email: a.email,
+          phone: a.phone,
+          birth_date: a.birth_date,
+          age: a.age,
+          gender: a.gender || 'Masculino',
+          weight: a.weight ? Number(a.weight) : null,
+          role: 'athlete',
+          coach_id: a.coach_id,
+        }));
+
+        setAthletes(loadedAthletes);
+        if (loadedAthletes.length > 0) {
+          const firstId = loadedAthletes[0].id;
+          setRaceForm((prev) => ({ ...prev, athleteId: prev.athleteId || firstId }));
+          setLactateAthleteId((prev) => prev || firstId);
+        }
+
+        const { data: raceData } = await supabase
+          .from('races')
+          .select('*')
+          .eq('coach_id', userId);
+
+        const formattedRaces: Race[] = (raceData || []).map((r: any) => ({
+          id: r.id,
+          name: r.name,
+          date: r.date,
+          location: r.location,
+          distance: Number(r.distance),
+          elevation: Number(r.elevation || 0),
+          checkpointKms: r.checkpoint_kms || [],
+          estimatedTotalTime: r.estimated_total_time,
+          athleteId: r.athlete_id,
+          targetCarbsPerHour: Number(r.target_carbs_per_hour || 60),
+          maxHeartRate: Number(r.max_heart_rate || 185),
+          restingHeartRate: Number(r.resting_heart_rate || 50),
+          gpxFileName: r.gpx_file_name,
+          weatherEstimate: r.weather_estimate,
+          preRaceNutrition: r.pre_race_nutrition,
+          athleteMetrics: r.athlete_metrics,
+          planSectors: r.plan_sectors || [],
+          gearChecklist: r.gear_checklist || DEFAULT_GEAR,
+          dropBags: r.drop_bags || [],
+          postRaceReview: r.post_race_review,
+        }));
+        setRaces(formattedRaces);
+      } catch (err) {
+        console.error('Erro ao ler Supabase, a alternar para modo local:', err);
+        enterLocalMode();
+      } finally {
+        setLoading(false);
+      }
+    },
+    [enterLocalMode]
+  );
+
+  useEffect(() => {
+    const initApp = async () => {
+      try {
+        const { data: { session } } = await supabase.auth.getSession();
+        if (session?.user) {
+          await loadFromSupabase(session.user.id, session.user.email || 'Treinador');
+          return;
+        }
+      } catch {
+        // Fallback para modo local
+      }
+
+      const existingLocal = localStorageService.getCoachSession();
+      if (existingLocal) {
+        enterLocalMode();
+      }
+    };
+    initApp();
+  }, [enterLocalMode, loadFromSupabase]);
+
+  useEffect(() => {
+    if (activeTab === 'lactate' && lactateAthleteId) {
+      loadLactateHistoryForAthlete(lactateAthleteId, coachProfile?.id, useSupabase);
+    }
+  }, [activeTab, lactateAthleteId, coachProfile?.id, useSupabase, loadLactateHistoryForAthlete]);
 
   const handleLoginSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -283,6 +388,7 @@ export default function CoachDashboard() {
     }
     localStorageService.logoutLocal();
     setUseSupabase(false);
+    setAthleteModeRaceId(null);
     setCoachProfile(null);
     setView('public');
   };
@@ -394,9 +500,13 @@ export default function CoachDashboard() {
     setActivityFiles(files);
     setAnalyzingActivity(true);
     setFitSummaryMsg(null);
+    setFitDiagnostics([]);
 
     try {
       const summary = await parseActivityFiles(files);
+      if (summary) {
+        setFitDiagnostics(summary.diagnostics || []);
+      }
       if (summary && summary.filesProcessed > 0) {
         setRaceForm((prev) => ({
           ...prev,
@@ -547,6 +657,7 @@ export default function CoachDashboard() {
       setGpxSummaryMsg(null);
       setActivityFiles([]);
       setFitSummaryMsg(null);
+      setFitDiagnostics([]);
       setActiveTab('races-list');
     } catch (err: any) {
       alert('Erro ao guardar plano de prova: ' + (err.message || ''));
@@ -637,33 +748,55 @@ export default function CoachDashboard() {
   };
 
   const handleApplyLactateToFormAndSave = async () => {
-    if (!lactateResult.lt2Hr) return;
+    if (!lactateResult.lt2Hr || !coachProfile) return;
+    const targetAthId = lactateAthleteId || athletes[0]?.id || '';
 
     setRaceForm((prev) => ({
       ...prev,
-      athleteId: lactateAthleteId || prev.athleteId,
+      athleteId: targetAthId || prev.athleteId,
       lthr: String(lactateResult.lt2Hr),
       lt1Hr: lactateResult.lt1Hr ? String(lactateResult.lt1Hr) : '',
       lt2Hr: String(lactateResult.lt2Hr),
       targetCarbsPerHour: String(lactateResult.recommendedMaxCarbsPerHour),
     }));
 
-    if (useSupabase && coachProfile && lactateAthleteId) {
+    const newRecord: SavedLactateTest = {
+      id: crypto.randomUUID(),
+      athlete_id: targetAthId,
+      test_date: new Date().toISOString().split('T')[0],
+      test_type: lactateTestType,
+      stages: lactateStages,
+      lt1_hr: lactateResult.lt1Hr,
+      lt1_pace: lactateResult.lt1Pace,
+      lt1_lactate: lactateResult.lt1Lactate,
+      lt2_hr: lactateResult.lt2Hr,
+      lt2_pace: lactateResult.lt2Pace,
+      lt2_lactate: lactateResult.lt2Lactate,
+      notes: `Carbs máx recomendados: ${lactateResult.recommendedMaxCarbsPerHour}g HC/h`,
+    };
+
+    if (useSupabase && targetAthId) {
       await supabase.from('lactate_tests').insert([
         {
-          athlete_id: lactateAthleteId,
+          id: newRecord.id,
+          athlete_id: newRecord.athlete_id,
           coach_id: coachProfile.id,
-          test_type: lactateTestType,
-          stages: lactateStages,
-          lt1_hr: lactateResult.lt1Hr,
-          lt1_pace: lactateResult.lt1Pace,
-          lt1_lactate: lactateResult.lt1Lactate,
-          lt2_hr: lactateResult.lt2Hr,
-          lt2_pace: lactateResult.lt2Pace,
-          lt2_lactate: lactateResult.lt2Lactate,
-          notes: `Carbs máx recomendados: ${lactateResult.recommendedMaxCarbsPerHour}g HC/h`,
+          test_date: newRecord.test_date,
+          test_type: newRecord.test_type,
+          stages: newRecord.stages,
+          lt1_hr: newRecord.lt1_hr,
+          lt1_pace: newRecord.lt1_pace,
+          lt1_lactate: newRecord.lt1_lactate,
+          lt2_hr: newRecord.lt2_hr,
+          lt2_pace: newRecord.lt2_pace,
+          lt2_lactate: newRecord.lt2_lactate,
+          notes: newRecord.notes,
         },
       ]);
+      await loadLactateHistoryForAthlete(targetAthId, coachProfile.id, true);
+    } else if (targetAthId) {
+      saveLocalLactateTest(newRecord);
+      await loadLactateHistoryForAthlete(targetAthId, coachProfile.id, false);
     }
 
     setLactateSavedMsg(
@@ -675,6 +808,7 @@ export default function CoachDashboard() {
     setEditingRaceId(race.id);
     setGpxSummaryMsg(null);
     setFitSummaryMsg(null);
+    setFitDiagnostics([]);
     setRaceForm({
       ...raceForm,
       name: race.name,
@@ -728,12 +862,17 @@ export default function CoachDashboard() {
   };
 
   const filteredRaces = filterAthleteId === 'all' ? races : races.filter((r) => r.athleteId === filterAthleteId);
+  const activeAthleteRace = athleteModeRaceId ? races.find((r) => r.id === athleteModeRaceId) : null;
+  const activeAthleteName = activeAthleteRace
+    ? athletes.find((a) => a.id === activeAthleteRace.athleteId)?.full_name ||
+      athletes.find((a) => a.id === activeAthleteRace.athleteId)?.name
+    : undefined;
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 font-sans print:bg-white print:text-black">
       <nav className="border-b border-slate-800 bg-slate-900/90 backdrop-blur-md fixed top-0 w-full z-50 print:hidden">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between">
-          <div className="flex items-center gap-2 cursor-pointer" onClick={() => setView('public')}>
+          <div className="flex items-center gap-2 cursor-pointer" onClick={() => { setAthleteModeRaceId(null); setView('public'); }}>
             <div className="bg-emerald-500 p-2 rounded-xl">
               <Mountain className="h-5 w-5 text-slate-950" />
             </div>
@@ -778,7 +917,13 @@ export default function CoachDashboard() {
       </nav>
 
       <main className="pt-24 pb-16 px-4 max-w-7xl mx-auto print:p-0">
-        {view === 'public' && (
+        {activeAthleteRace ? (
+          <AthleteRaceView
+            race={activeAthleteRace}
+            athleteName={activeAthleteName}
+            onBack={() => setAthleteModeRaceId(null)}
+          />
+        ) : view === 'public' ? (
           <div className="space-y-12 py-12 text-center max-w-3xl mx-auto">
             <span className="px-3 py-1 bg-emerald-500/10 border border-emerald-500/20 text-emerald-400 text-xs font-semibold rounded-full">
               Plataforma Exclusiva para Treinadores de Trail
@@ -804,9 +949,7 @@ export default function CoachDashboard() {
               </button>
             </div>
           </div>
-        )}
-
-        {view === 'login' && (
+        ) : view === 'login' ? (
           <div className="fixed inset-0 bg-slate-950/80 backdrop-blur-sm z-50 flex items-center justify-center p-4">
             <div className="bg-slate-900 border border-slate-800 p-6 sm:p-8 rounded-2xl max-w-md w-full shadow-2xl relative space-y-4">
               <button onClick={() => setView('public')} className="absolute top-4 right-4 text-slate-400 hover:text-white">
@@ -874,9 +1017,7 @@ export default function CoachDashboard() {
               </button>
             </div>
           </div>
-        )}
-
-        {view === 'coach' && coachProfile && (
+        ) : view === 'coach' && coachProfile ? (
           <div className="grid grid-cols-1 md:grid-cols-4 gap-8">
             <div className="md:col-span-1 space-y-2 print:hidden">
               <div className="bg-slate-900 border border-slate-800 p-4 rounded-2xl space-y-1.5 sticky top-24 shadow-xl">
@@ -916,7 +1057,7 @@ export default function CoachDashboard() {
                 </button>
 
                 <button
-                  onClick={() => { setEditingRaceId(null); setGpxSummaryMsg(null); setFitSummaryMsg(null); setActiveTab('new-race'); }}
+                  onClick={() => { setEditingRaceId(null); setGpxSummaryMsg(null); setFitSummaryMsg(null); setFitDiagnostics([]); setActiveTab('new-race'); }}
                   className={`w-full flex items-center gap-3 px-4 py-3 rounded-xl text-xs font-semibold transition-all ${
                     activeTab === 'new-race'
                       ? 'bg-emerald-500 text-slate-950 shadow-lg'
@@ -940,7 +1081,7 @@ export default function CoachDashboard() {
             </div>
 
             <div className="md:col-span-3 space-y-6">
-              {/* MÓDULO DE LACTATO */}
+              {/* MÓDULO DE LACTATO + HISTÓRICO */}
               {activeTab === 'lactate' && (
                 <div className="bg-slate-900 border border-slate-800 p-6 sm:p-8 rounded-2xl space-y-6 shadow-xl">
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-slate-800 pb-4">
@@ -1033,6 +1174,7 @@ export default function CoachDashboard() {
                             <td className="py-2.5 px-4 text-slate-400">{st.rpe ?? '—'}/10</td>
                             <td className="py-2.5 px-4 text-right">
                               <button
+                                type="button"
                                 onClick={() => setLactateStages((prev) => prev.filter((x) => x.id !== st.id))}
                                 className="text-red-400 hover:text-red-300 p-1"
                               >
@@ -1125,6 +1267,64 @@ export default function CoachDashboard() {
                       Ir para Criar/Editar Prova →
                     </button>
                   </div>
+
+                  {lactateHistory.length > 0 && (
+                    <div className="bg-slate-950 p-4 rounded-xl border border-slate-800 space-y-3 pt-4">
+                      <h3 className="text-xs font-bold text-slate-300 uppercase tracking-wider">
+                        Histórico de Testes do Atleta ({lactateHistory.length})
+                      </h3>
+                      <div className="space-y-2">
+                        {lactateHistory.map((item, idx) => {
+                          const prev = lactateHistory[idx + 1];
+                          const lt2Diff =
+                            item.lt2_hr && prev?.lt2_hr ? item.lt2_hr - prev.lt2_hr : null;
+
+                          return (
+                            <div
+                              key={item.id}
+                              className="bg-slate-900 p-3 rounded-lg border border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs"
+                            >
+                              <div className="space-y-1">
+                                <div className="flex items-center gap-2 flex-wrap">
+                                  <strong className="text-white">{item.test_date}</strong>
+                                  <span className="text-[11px] bg-slate-800 text-slate-300 px-2 py-0.5 rounded">
+                                    {item.test_type}
+                                  </span>
+                                  {lt2Diff !== null && lt2Diff !== 0 && (
+                                    <span
+                                      className={`text-[11px] font-semibold ${
+                                        lt2Diff > 0 ? 'text-emerald-400' : 'text-amber-300'
+                                      }`}
+                                    >
+                                      LT2: {lt2Diff > 0 ? `+${lt2Diff}` : lt2Diff} bpm vs anterior
+                                    </span>
+                                  )}
+                                </div>
+                                <p className="text-slate-400">
+                                  LT1: <strong className="text-emerald-400">{item.lt1_hr ?? '—'} bpm</strong> ({item.lt1_pace ?? '—'}) •{' '}
+                                  LT2: <strong className="text-red-400">{item.lt2_hr ?? '—'} bpm</strong> ({item.lt2_pace ?? '—'})
+                                </p>
+                              </div>
+
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  if (Array.isArray(item.stages) && item.stages.length > 0) {
+                                    setLactateStages(item.stages);
+                                    setLactateTestType(item.test_type);
+                                    setLactateSavedMsg(`Teste de ${item.test_date} carregado para análise.`);
+                                  }
+                                }}
+                                className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-emerald-400 rounded-lg text-xs font-semibold self-start sm:self-auto"
+                              >
+                                Carregar Patamares
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -1214,6 +1414,12 @@ export default function CoachDashboard() {
                                   </p>
                                 </div>
                                 <div className="flex items-center gap-2 print:hidden">
+                                  <button
+                                    onClick={(e) => { e.stopPropagation(); setAthleteModeRaceId(race.id); }}
+                                    className="px-3 py-1.5 bg-teal-500/10 hover:bg-teal-500/20 text-teal-300 rounded-lg text-xs flex items-center gap-1"
+                                  >
+                                    <Smartphone className="h-3.5 w-3.5" /> Vista Atleta
+                                  </button>
                                   <button
                                     onClick={(e) => { e.stopPropagation(); printSingleRace(race.id); }}
                                     className="px-3 py-1.5 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-400 rounded-lg text-xs flex items-center gap-1"
@@ -1543,6 +1749,7 @@ export default function CoachDashboard() {
                       </div>
                     </div>
 
+                    {/* Secção 2: .FIT / .GZ + Diagnóstico */}
                     <div className="bg-slate-950 p-5 rounded-2xl border border-emerald-500/30 space-y-4">
                       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                         <div>
@@ -1586,8 +1793,38 @@ export default function CoachDashboard() {
                           <CheckCircle2 className="h-3.5 w-3.5" /> {fitSummaryMsg}
                         </p>
                       )}
+
+                      {fitDiagnostics.length > 0 && !analyzingActivity && (
+                        <div className="space-y-1.5 pt-2 border-t border-slate-900">
+                          {fitDiagnostics.map((d, i) => (
+                            <div
+                              key={i}
+                              className={`text-[11px] px-3 py-1.5 rounded-lg flex items-center justify-between gap-2 ${
+                                d.ok
+                                  ? 'bg-slate-900 text-slate-300 border border-slate-800'
+                                  : 'bg-red-500/10 text-red-300 border border-red-500/20'
+                              }`}
+                            >
+                              <span className="flex items-center gap-1.5 font-medium">
+                                {d.ok ? (
+                                  <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
+                                ) : (
+                                  <AlertCircle className="h-3.5 w-3.5 text-red-400 shrink-0" />
+                                )}
+                                {d.fileName}
+                              </span>
+                              <span>
+                                {d.ok
+                                  ? `${d.distanceKm} km • ${d.hours}h • +${d.ascentM}m D+${d.maxHr ? ` • FC Máx ${d.maxHr}` : ''}`
+                                  : d.reason || 'Sem dados válidos'}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
                     </div>
 
+                    {/* Secção 3: Métricas Fisiológicas & Limiares */}
                     <div className="space-y-6 pt-2">
                       <h3 className="text-sm font-bold text-emerald-400 uppercase tracking-wide flex items-center gap-2 border-t border-slate-800 pt-6">
                         <Activity className="h-4 w-4" /> 3. Perfil Fisiológico, Lactato & Ritmos
@@ -1681,7 +1918,7 @@ export default function CoachDashboard() {
                 </div>
               )}
 
-              {/* LISTA DE PROVAS + MATERIAL OBRIGATÓRIO + DROP BAGS + PÓS-PROVA */}
+              {/* LISTA DE PROVAS + VISTA ATLETA + MATERIAL + DROP BAGS + PÓS-PROVA */}
               {activeTab === 'races-list' && (
                 <div className="space-y-6">
                   <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 border-b border-slate-800 pb-4 print:hidden">
@@ -1703,7 +1940,7 @@ export default function CoachDashboard() {
                       </select>
 
                       <button
-                        onClick={() => { setEditingRaceId(null); setGpxSummaryMsg(null); setFitSummaryMsg(null); setActiveTab('new-race'); }}
+                        onClick={() => { setEditingRaceId(null); setGpxSummaryMsg(null); setFitSummaryMsg(null); setFitDiagnostics([]); setActiveTab('new-race'); }}
                         className="bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold px-3 py-2 rounded-xl text-xs flex items-center gap-1.5 transition-all"
                       >
                         <Sparkles className="h-3.5 w-3.5" /> Nova Prova
@@ -1753,7 +1990,13 @@ export default function CoachDashboard() {
                               </p>
                             </div>
 
-                            <div className="flex items-center gap-2 print:hidden">
+                            <div className="flex items-center gap-2 flex-wrap print:hidden">
+                              <button
+                                onClick={() => setAthleteModeRaceId(race.id)}
+                                className="px-3 py-1.5 bg-teal-500/10 hover:bg-teal-500/20 text-teal-300 rounded-lg text-xs flex items-center gap-1"
+                              >
+                                <Smartphone className="h-3.5 w-3.5" /> Vista Atleta
+                              </button>
                               <button
                                 onClick={() => printSingleRace(race.id)}
                                 className="px-3 py-1.5 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-400 rounded-lg text-xs flex items-center gap-1"
