@@ -914,8 +914,8 @@ export default function CoachDashboard() {
   const filteredRaces = filterAthleteId === 'all' ? races : races.filter((r) => r.athleteId === filterAthleteId);
   const activeAthleteRace = athleteModeRaceId ? races.find((r) => r.id === athleteModeRaceId) : null;
   const activeAthleteName = activeAthleteRace
-    ? athletes.find((a) => a.id === activeAthleteRace.athleteId)?.full_name ||
-      athletes.find((a) => a.id === activeAthleteRace.athleteId)?.name
+     athletes.find((a) => a.id === activeAthleteRace.athleteId)?.full_name ||
+     athletes.find((a) => a.id === activeAthleteRace.athleteId)?.name
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 font-sans print:bg-white print:text-black">
