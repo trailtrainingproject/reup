@@ -23,6 +23,21 @@ export interface LactateAnalysisResult {
   recommendedMaxCarbsPerHour: number;
 }
 
+export interface SavedLactateTest {
+  id: string;
+  athlete_id: string;
+  test_date: string;
+  test_type: 'campo_subida' | 'pista' | 'passadeira' | 'estimado';
+  stages: LactateStage[];
+  lt1_hr: number | null;
+  lt1_pace: string | null;
+  lt1_lactate: number | null;
+  lt2_hr: number | null;
+  lt2_pace: string | null;
+  lt2_lactate: number | null;
+  notes?: string | null;
+}
+
 /**
  * Calcula LT1 e LT2 a partir dos patamares incrementais:
  * - LT1: primeiro patamar com subida >= +0.5 mmol/L acima da linha de base (mínimo inicial)
