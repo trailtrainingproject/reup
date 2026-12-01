@@ -34,19 +34,36 @@ import {
   Calendar,
   Printer,
   Clock,
-  HardDrive
+  HardDrive,
+  FlaskConical,
+  Flag,
+  Backpack,
+  ClipboardCheck
 } from 'lucide-react';
-import { Race } from '../types/trailx';
+import { supabase } from '../lib/supabase';
+import { Race, GearChecklistItem, DropBagItem } from '../types/trailx';
 import { analyzeGPX, buildRaceSectorsFromGPX } from '../lib/gpx-analyzer';
 import { parseActivityFiles } from '../lib/fit-analyzer';
 import { fetchWeatherEstimate } from '../lib/weather';
 import { generatePreRaceNutrition } from '../lib/nutrition';
+import { analyzeLactateCurve, LactateStage, LactateAnalysisResult } from '../lib/lactate';
 import { localStorageService, LocalAthlete } from '../lib/storage';
+
+const DEFAULT_GEAR: GearChecklistItem[] = [
+  { id: 'g1', item: 'Mochila / colete de hidratação + reservatórios', checked: false },
+  { id: 'g2', item: 'Corta-vento / impermeável com costura selada', checked: false },
+  { id: 'g3', item: 'Manta térmica de sobrevivência', checked: false },
+  { id: 'g4', item: 'Frontal + pilha/bateria suplente', checked: false },
+  { id: 'g5', item: 'Telemóvel carregado com track GPX e contacto emergência', checked: false },
+];
 
 export default function CoachDashboard() {
   const [view, setView] = useState<'public' | 'login' | 'coach'>('public');
-  const [activeTab, setActiveTab] = useState<'athletes-list' | 'new-athlete' | 'athlete-profile' | 'races-list' | 'new-race'>('athletes-list');
+  const [activeTab, setActiveTab] = useState<
+    'athletes-list' | 'new-athlete' | 'athlete-profile' | 'races-list' | 'new-race' | 'lactate'
+  >('athletes-list');
 
+  const [useSupabase, setUseSupabase] = useState(false);
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [loading, setLoading] = useState(false);
@@ -79,6 +96,7 @@ export default function CoachDashboard() {
     location: 'Penacova',
     distance: '',
     elevation: '',
+    checkpointsInput: '', // ex: "12, 28"
     athleteId: '',
     targetCarbsPerHour: '60',
     maxHeartRate: '185',
@@ -90,6 +108,8 @@ export default function CoachDashboard() {
     testedMaxHR: '190',
     avgTrainingHR: '145',
     lthr: '172',
+    lt1Hr: '',
+    lt2Hr: '',
     avgPace: '5:10 min/km',
     avgSpeed: '11.6 km/h',
     flatPace: '4:30 min/km',
@@ -103,24 +123,168 @@ export default function CoachDashboard() {
   const [fitSummaryMsg, setFitSummaryMsg] = useState<string | null>(null);
   const [analyzingActivity, setAnalyzingActivity] = useState(false);
 
+  // Estado do Módulo de Lactato
+  const [lactateAthleteId, setLactateAthleteId] = useState<string>('');
+  const [lactateTestType, setLactateTestType] = useState<'campo_subida' | 'pista' | 'passadeira' | 'estimado'>('campo_subida');
+  const [lactateStages, setLactateStages] = useState<LactateStage[]>([
+    { id: 's1', stageOrder: 1, label: 'Patamar 1', paceOrSpeed: '6:00 min/km', paceMinutes: 6.0, heartRate: 135, lactateMmol: 1.2, rpe: 3 },
+    { id: 's2', stageOrder: 2, label: 'Patamar 2', paceOrSpeed: '5:20 min/km', paceMinutes: 5.33, heartRate: 148, lactateMmol: 1.8, rpe: 5 },
+    { id: 's3', stageOrder: 3, label: 'Patamar 3', paceOrSpeed: '4:50 min/km', paceMinutes: 4.83, heartRate: 162, lactateMmol: 3.1, rpe: 7 },
+    { id: 's4', stageOrder: 4, label: 'Patamar 4', paceOrSpeed: '4:25 min/km', paceMinutes: 4.42, heartRate: 175, lactateMmol: 5.4, rpe: 9 },
+  ]);
+  const [newStageForm, setNewStageForm] = useState({
+    label: '',
+    paceOrSpeed: '4:10 min/km',
+    heartRate: '182',
+    lactateMmol: '7.2',
+    rpe: '9'
+  });
+  const [lactateSavedMsg, setLactateSavedMsg] = useState<string | null>(null);
+
   useEffect(() => {
-    const existingSession = localStorageService.getCoachSession();
-    if (existingSession) {
-      enterLocalMode();
-    }
+    initApp();
   }, []);
 
+  const initApp = async () => {
+    try {
+      const { data: { session } } = await supabase.auth.getSession();
+      if (session?.user) {
+        await loadFromSupabase(session.user.id, session.user.email || 'Treinador');
+        return;
+      }
+    } catch {
+      // Fallback para modo local
+    }
+
+    const existingLocal = localStorageService.getCoachSession();
+    if (existingLocal) {
+      enterLocalMode();
+    }
+  };
+
+  const loadFromSupabase = async (userId: string, userEmail: string) => {
+    setLoading(true);
+    try {
+      const { data: profile } = await supabase
+        .from('profiles')
+        .select('*')
+        .eq('id', userId)
+        .maybeSingle();
+
+      const coach = profile || { id: userId, full_name: userEmail };
+      setCoachProfile(coach);
+      setUseSupabase(true);
+      setView('coach');
+
+      const { data: athData } = await supabase
+        .from('profiles')
+        .select('*')
+        .eq('coach_id', userId)
+        .eq('role', 'athlete');
+
+      const loadedAthletes: LocalAthlete[] = (athData || []).map((a: any) => ({
+        id: a.id,
+        name: a.full_name || a.name || 'Atleta',
+        full_name: a.full_name || a.name || 'Atleta',
+        email: a.email,
+        phone: a.phone,
+        birth_date: a.birth_date,
+        age: a.age,
+        gender: a.gender || 'Masculino',
+        weight: a.weight ? Number(a.weight) : null,
+        role: 'athlete',
+        coach_id: a.coach_id,
+      }));
+
+      setAthletes(loadedAthletes);
+      if (loadedAthletes.length > 0) {
+        setRaceForm((prev) => ({ ...prev, athleteId: prev.athleteId || loadedAthletes[0].id }));
+        setLactateAthleteId((prev) => prev || loadedAthletes[0].id);
+      }
+
+      const { data: raceData } = await supabase
+        .from('races')
+        .select('*')
+        .eq('coach_id', userId);
+
+      const formattedRaces: Race[] = (raceData || []).map((r: any) => ({
+        id: r.id,
+        name: r.name,
+        date: r.date,
+        location: r.location,
+        distance: Number(r.distance),
+        elevation: Number(r.elevation || 0),
+        checkpointKms: r.checkpoint_kms || [],
+        estimatedTotalTime: r.estimated_total_time,
+        athleteId: r.athlete_id,
+        targetCarbsPerHour: Number(r.target_carbs_per_hour || 60),
+        maxHeartRate: Number(r.max_heart_rate || 185),
+        restingHeartRate: Number(r.resting_heart_rate || 50),
+        gpxFileName: r.gpx_file_name,
+        weatherEstimate: r.weather_estimate,
+        preRaceNutrition: r.pre_race_nutrition,
+        athleteMetrics: r.athlete_metrics,
+        planSectors: r.plan_sectors || [],
+        gearChecklist: r.gear_checklist || DEFAULT_GEAR,
+        dropBags: r.drop_bags || [],
+        postRaceReview: r.post_race_review,
+      }));
+      setRaces(formattedRaces);
+    } catch (err) {
+      console.error('Erro ao ler Supabase, a alternar para modo local:', err);
+      enterLocalMode();
+    } finally {
+      setLoading(false);
+    }
+  };
+
   const enterLocalMode = () => {
+    setUseSupabase(false);
     const coach = localStorageService.loginLocal();
     setCoachProfile(coach);
     const loadedAthletes = localStorageService.getAthletes();
-    const loadedRaces = localStorageService.getRaces();
+    const loadedRaces = localStorageService.getRaces().map((r) => ({
+      ...r,
+      gearChecklist: r.gearChecklist || DEFAULT_GEAR,
+      dropBags: r.dropBags || [],
+    }));
     setAthletes(loadedAthletes);
     setRaces(loadedRaces);
     if (loadedAthletes.length > 0) {
       setRaceForm((prev) => ({ ...prev, athleteId: prev.athleteId || loadedAthletes[0].id }));
+      setLactateAthleteId((prev) => prev || loadedAthletes[0].id);
     }
     setView('coach');
+  };
+
+  const handleLoginSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setLoading(true);
+    setErrorMessage(null);
+
+    try {
+      const { data, error } = await supabase.auth.signInWithPassword({ email, password });
+      if (error) throw error;
+      if (data.user) {
+        await loadFromSupabase(data.user.id, data.user.email || email);
+      }
+    } catch (err: any) {
+      setErrorMessage(
+        (err.message || 'Falha no login Supabase') + ' — pode também clicar em "Entrar em Modo Local".'
+      );
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleLogout = async () => {
+    if (useSupabase) {
+      await supabase.auth.signOut();
+    }
+    localStorageService.logoutLocal();
+    setUseSupabase(false);
+    setCoachProfile(null);
+    setView('public');
   };
 
   const handleBirthDateChange = (dateString: string) => {
@@ -138,62 +302,66 @@ export default function CoachDashboard() {
     setNewAthlete((prev) => ({ ...prev, birthDate: dateString, age: calculatedAge }));
   };
 
-  const handleAddAthlete = (e: React.FormEvent) => {
+  const handleAddAthlete = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newAthlete.name || !coachProfile) return;
     setAddingAthlete(true);
 
-    try {
-      const athlete: LocalAthlete = {
-        id: crypto.randomUUID(),
-        name: newAthlete.name,
-        full_name: newAthlete.name,
-        email: newAthlete.email || null,
-        phone: newAthlete.phone || null,
-        birth_date: newAthlete.birthDate || null,
-        age: newAthlete.age ? parseInt(newAthlete.age) : null,
-        gender: newAthlete.gender,
-        weight: newAthlete.weight ? parseFloat(newAthlete.weight) : null,
-        role: 'athlete',
-        coach_id: coachProfile.id
-      };
+    const athlete: LocalAthlete = {
+      id: crypto.randomUUID(),
+      name: newAthlete.name,
+      full_name: newAthlete.name,
+      email: newAthlete.email || null,
+      phone: newAthlete.phone || null,
+      birth_date: newAthlete.birthDate || null,
+      age: newAthlete.age ? parseInt(newAthlete.age, 10) : null,
+      gender: newAthlete.gender,
+      weight: newAthlete.weight ? parseFloat(newAthlete.weight) : null,
+      role: 'athlete',
+      coach_id: coachProfile.id,
+    };
 
-      const updated = localStorageService.saveAthlete(athlete);
-      setAthletes(updated);
+    try {
+      if (useSupabase) {
+        const { error } = await supabase.from('profiles').insert([athlete]);
+        if (error) throw error;
+        await loadFromSupabase(coachProfile.id, coachProfile.full_name || '');
+      } else {
+        const updated = localStorageService.saveAthlete(athlete);
+        setAthletes(updated);
+      }
+
       if (!raceForm.athleteId) {
         setRaceForm((prev) => ({ ...prev, athleteId: athlete.id }));
       }
+      setLactateAthleteId((prev) => prev || athlete.id);
       setNewAthlete({ name: '', email: '', phone: '', birthDate: '', age: '', gender: 'Masculino', weight: '' });
       setActiveTab('athletes-list');
+    } catch (err: any) {
+      alert('Erro ao guardar atleta: ' + (err.message || ''));
     } finally {
       setAddingAthlete(false);
     }
   };
 
-  const handleDeleteAthlete = (athleteId: string) => {
+  const handleDeleteAthlete = async (athleteId: string) => {
     if (!confirm('Tem a certeza que deseja remover este atleta?')) return;
-    const updated = localStorageService.deleteAthlete(athleteId);
-    setAthletes(updated);
+    if (useSupabase && coachProfile) {
+      const { error } = await supabase.from('profiles').delete().eq('id', athleteId);
+      if (error) {
+        alert('Erro ao eliminar no Supabase: ' + error.message);
+        return;
+      }
+      await loadFromSupabase(coachProfile.id, coachProfile.full_name || '');
+    } else {
+      const updated = localStorageService.deleteAthlete(athleteId);
+      setAthletes(updated);
+    }
+
     if (selectedAthlete?.id === athleteId) {
       setSelectedAthlete(null);
       setActiveTab('athletes-list');
     }
-  };
-
-  const handleLogin = (e: React.FormEvent) => {
-    e.preventDefault();
-    setLoading(true);
-    setErrorMessage(null);
-    setTimeout(() => {
-      setLoading(false);
-      enterLocalMode();
-    }, 250);
-  };
-
-  const handleLogout = () => {
-    localStorageService.logoutLocal();
-    setCoachProfile(null);
-    setView('public');
   };
 
   const handleGpxFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -205,14 +373,12 @@ export default function CoachDashboard() {
     try {
       const text = await file.text();
       const stats = analyzeGPX(text);
-
       setRaceForm((prev) => ({
         ...prev,
         name: prev.name.trim() ? prev.name : file.name.replace(/\.gpx$/i, '').replace(/[_-]+/g, ' '),
         distance: String(stats.totalDistanceKm),
-        elevation: String(stats.totalElevationGain)
+        elevation: String(stats.totalElevationGain),
       }));
-
       setGpxSummaryMsg(
         `GPX lido: ${stats.totalDistanceKm} km | +${stats.totalElevationGain}m D+ / -${stats.totalElevationLoss}m D- (${stats.pointsCount} pontos)`
       );
@@ -245,7 +411,7 @@ export default function CoachDashboard() {
           avgSpeed: summary.avgSpeed,
           flatPace: summary.flatPace,
           uphillPace: summary.uphillPace,
-          downhillPace: summary.downhillPace
+          downhillPace: summary.downhillPace,
         }));
         setFitSummaryMsg(
           `${summary.filesProcessed} treino(s) lido(s): ${summary.totalSampleKm} km, +${summary.totalSampleDPlus}m D+, Ritmo médio ${summary.avgPace}, FC Máx ${summary.maxHeartRate} bpm`
@@ -253,28 +419,32 @@ export default function CoachDashboard() {
       } else {
         setFitSummaryMsg('Não foi possível extrair sessões válidas deste(s) ficheiro(s) .FIT/.GZ.');
       }
-    } catch (err) {
-      console.error('Erro ao processar ficheiros:', err);
+    } catch {
       setFitSummaryMsg('Erro técnico ao interpretar os ficheiros .FIT.');
     } finally {
       setAnalyzingActivity(false);
     }
   };
 
+  const parseCheckpointsInput = (input: string, maxDist: number): number[] => {
+    return input
+      .split(',')
+      .map((s) => parseFloat(s.trim().replace(',', '.')))
+      .filter((n) => !Number.isNaN(n) && n > 0 && n < maxDist)
+      .sort((a, b) => a - b);
+  };
+
   const handleSaveRace = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!raceForm.name || !raceForm.distance || !coachProfile) return;
 
-    let targetAthleteId = raceForm.athleteId;
-    if (!targetAthleteId && athletes.length > 0) {
-      targetAthleteId = athletes[0].id;
-    }
-
+    const targetAthleteId = raceForm.athleteId || (athletes.length > 0 ? athletes[0].id : '');
     const dist = parseFloat(raceForm.distance);
-    const elev = parseInt(raceForm.elevation) || 0;
-    const carbs = parseInt(raceForm.targetCarbsPerHour) || 60;
-    const maxHR = parseInt(raceForm.maxHeartRate) || 185;
-    const restHR = parseInt(raceForm.restingHeartRate) || 50;
+    const elev = parseInt(raceForm.elevation, 10) || 0;
+    const carbs = parseInt(raceForm.targetCarbsPerHour, 10) || 60;
+    const maxHR = parseInt(raceForm.maxHeartRate, 10) || 185;
+    const restHR = parseInt(raceForm.restingHeartRate, 10) || 50;
+    const checkpointKms = parseCheckpointsInput(raceForm.checkpointsInput, dist);
 
     let gpxTextContent: string | null = null;
     if (gpxFile) {
@@ -290,9 +460,10 @@ export default function CoachDashboard() {
       paces: {
         flatPace: raceForm.flatPace,
         uphillPace: raceForm.uphillPace,
-        downhillPace: raceForm.downhillPace
+        downhillPace: raceForm.downhillPace,
       },
-      gpxText: gpxTextContent
+      gpxText: gpxTextContent,
+      checkpointKm: checkpointKms.length > 0 ? checkpointKms : undefined,
     });
 
     const assignedAth = athletes.find((a) => a.id === targetAthleteId);
@@ -300,19 +471,22 @@ export default function CoachDashboard() {
     const preRaceNutrition = generatePreRaceNutrition(athWeight);
     const weatherEstimate = await fetchWeatherEstimate(raceForm.location, raceForm.date);
 
-    const newRace: Race = {
+    const existingRace = editingRaceId ? races.find((r) => r.id === editingRaceId) : undefined;
+
+    const raceObj: Race = {
       id: editingRaceId || crypto.randomUUID(),
       name: raceForm.name,
       date: raceForm.date,
       location: raceForm.location,
       distance: dist,
       elevation: elev,
+      checkpointKms,
       estimatedTotalTime: totalEstimatedTime,
       athleteId: targetAthleteId,
       targetCarbsPerHour: carbs,
       maxHeartRate: maxHR,
       restingHeartRate: restHR,
-      gpxFileName: gpxFile ? gpxFile.name : null,
+      gpxFileName: gpxFile ? gpxFile.name : existingRace?.gpxFileName || null,
       weatherEstimate,
       preRaceNutrition,
       athleteMetrics: {
@@ -320,21 +494,165 @@ export default function CoachDashboard() {
         weeklyHours: raceForm.weeklyHours,
         weeklyDPlus: raceForm.weeklyDPlus,
         lthr: raceForm.lthr,
+        lt1Hr: raceForm.lt1Hr || undefined,
+        lt2Hr: raceForm.lt2Hr || undefined,
         flatPace: raceForm.flatPace,
         uphillPace: raceForm.uphillPace,
-        downhillPace: raceForm.downhillPace
+        downhillPace: raceForm.downhillPace,
       },
-      planSectors
+      planSectors,
+      gearChecklist: existingRace?.gearChecklist || DEFAULT_GEAR,
+      dropBags: existingRace?.dropBags || [],
+      postRaceReview: existingRace?.postRaceReview,
     };
 
-    const updatedRaces = localStorageService.saveRace(newRace);
-    setRaces(updatedRaces);
-    setEditingRaceId(null);
-    setGpxFile(null);
-    setGpxSummaryMsg(null);
-    setActivityFiles([]);
-    setFitSummaryMsg(null);
-    setActiveTab('races-list');
+    try {
+      if (useSupabase) {
+        const dbPayload = {
+          id: raceObj.id,
+          name: raceObj.name,
+          date: raceObj.date,
+          location: raceObj.location,
+          distance: raceObj.distance,
+          elevation: raceObj.elevation,
+          estimated_total_time: raceObj.estimatedTotalTime,
+          athlete_id: raceObj.athleteId || null,
+          coach_id: coachProfile.id,
+          target_carbs_per_hour: raceObj.targetCarbsPerHour,
+          max_heart_rate: raceObj.maxHeartRate,
+          resting_heart_rate: raceObj.restingHeartRate,
+          gpx_file_name: raceObj.gpxFileName,
+          weather_estimate: raceObj.weatherEstimate,
+          pre_race_nutrition: raceObj.preRaceNutrition,
+          athlete_metrics: raceObj.athleteMetrics,
+          plan_sectors: raceObj.planSectors,
+          gear_checklist: raceObj.gearChecklist,
+          drop_bags: raceObj.dropBags,
+          post_race_review: raceObj.postRaceReview || null,
+        };
+
+        const { error } = editingRaceId
+          ? await supabase.from('races').update(dbPayload).eq('id', editingRaceId)
+          : await supabase.from('races').insert([dbPayload]);
+
+        if (error) throw error;
+        await loadFromSupabase(coachProfile.id, coachProfile.full_name || '');
+      } else {
+        const updated = localStorageService.saveRace(raceObj);
+        setRaces(updated);
+      }
+
+      setEditingRaceId(null);
+      setGpxFile(null);
+      setGpxSummaryMsg(null);
+      setActivityFiles([]);
+      setFitSummaryMsg(null);
+      setActiveTab('races-list');
+    } catch (err: any) {
+      alert('Erro ao guardar plano de prova: ' + (err.message || ''));
+    }
+  };
+
+  const persistRaceUpdates = async (updatedRace: Race) => {
+    const nextList = races.map((r) => (r.id === updatedRace.id ? updatedRace : r));
+    setRaces(nextList);
+    if (!useSupabase) {
+      localStorageService.saveRace(updatedRace);
+      return;
+    }
+    await supabase
+      .from('races')
+      .update({
+        gear_checklist: updatedRace.gearChecklist,
+        drop_bags: updatedRace.dropBags,
+        post_race_review: updatedRace.postRaceReview,
+      })
+      .eq('id', updatedRace.id);
+  };
+
+  const toggleGearItem = async (race: Race, itemId: string) => {
+    const nextGear = (race.gearChecklist || DEFAULT_GEAR).map((g) =>
+      g.id === itemId ? { ...g, checked: !g.checked } : g
+    );
+    await persistRaceUpdates({ ...race, gearChecklist: nextGear });
+  };
+
+  const handleAddDropBag = async (race: Race, kmStr: string, station: string, items: string) => {
+    const kmVal = parseFloat(kmStr);
+    if (Number.isNaN(kmVal) || !station.trim() || !items.trim()) return;
+    const bag: DropBagItem = {
+      id: crypto.randomUUID(),
+      km: kmVal,
+      stationName: station.trim(),
+      itemsToLeave: items.trim(),
+    };
+    const nextBags = [...(race.dropBags || []), bag].sort((a, b) => a.km - b.km);
+    await persistRaceUpdates({ ...race, dropBags: nextBags });
+  };
+
+  // Lógica de Lactato
+  const lactateResult: LactateAnalysisResult = analyzeLactateCurve(lactateStages);
+
+  const handleAddLactateStage = () => {
+    const lac = parseFloat(newStageForm.lactateMmol.replace(',', '.'));
+    const hr = parseInt(newStageForm.heartRate, 10);
+    if (Number.isNaN(lac) || Number.isNaN(hr)) return;
+
+    const paceMatch = newStageForm.paceOrSpeed.match(/(\d+):(\d+)/);
+    const paceMinutes = paceMatch
+      ? parseInt(paceMatch[1], 10) + parseInt(paceMatch[2], 10) / 60
+      : 5.0;
+
+    const nextOrder = lactateStages.length + 1;
+    setLactateStages((prev) => [
+      ...prev,
+      {
+        id: crypto.randomUUID(),
+        stageOrder: nextOrder,
+        label: newStageForm.label.trim() || `Patamar ${nextOrder}`,
+        paceOrSpeed: newStageForm.paceOrSpeed.trim() || '5:00 min/km',
+        paceMinutes,
+        heartRate: hr,
+        lactateMmol: lac,
+        rpe: parseInt(newStageForm.rpe, 10) || 6,
+      },
+    ]);
+    setNewStageForm((prev) => ({ ...prev, label: '' }));
+  };
+
+  const handleApplyLactateToFormAndSave = async () => {
+    if (!lactateResult.lt2Hr) return;
+
+    setRaceForm((prev) => ({
+      ...prev,
+      athleteId: lactateAthleteId || prev.athleteId,
+      lthr: String(lactateResult.lt2Hr),
+      lt1Hr: lactateResult.lt1Hr ? String(lactateResult.lt1Hr) : '',
+      lt2Hr: String(lactateResult.lt2Hr),
+      targetCarbsPerHour: String(lactateResult.recommendedMaxCarbsPerHour),
+    }));
+
+    if (useSupabase && coachProfile && lactateAthleteId) {
+      await supabase.from('lactate_tests').insert([
+        {
+          athlete_id: lactateAthleteId,
+          coach_id: coachProfile.id,
+          test_type: lactateTestType,
+          stages: lactateStages,
+          lt1_hr: lactateResult.lt1Hr,
+          lt1_pace: lactateResult.lt1Pace,
+          lt1_lactate: lactateResult.lt1Lactate,
+          lt2_hr: lactateResult.lt2Hr,
+          lt2_pace: lactateResult.lt2Pace,
+          lt2_lactate: lactateResult.lt2Lactate,
+          notes: `Carbs máx recomendados: ${lactateResult.recommendedMaxCarbsPerHour}g HC/h`,
+        },
+      ]);
+    }
+
+    setLactateSavedMsg(
+      `Limiares aplicados! LT1: ${lactateResult.lt1Hr} bpm | LT2/LTHR: ${lactateResult.lt2Hr} bpm | Alvo HC: ${lactateResult.recommendedMaxCarbsPerHour}g/h`
+    );
   };
 
   const handleEditRace = (race: Race) => {
@@ -348,6 +666,7 @@ export default function CoachDashboard() {
       location: race.location || 'Penacova',
       distance: String(race.distance),
       elevation: String(race.elevation),
+      checkpointsInput: (race.checkpointKms || []).join(', '),
       athleteId: race.athleteId || (athletes.length > 0 ? athletes[0].id : ''),
       targetCarbsPerHour: String(race.targetCarbsPerHour),
       maxHeartRate: String(race.maxHeartRate),
@@ -356,17 +675,23 @@ export default function CoachDashboard() {
       weeklyHours: race.athleteMetrics?.weeklyHours || raceForm.weeklyHours,
       weeklyDPlus: race.athleteMetrics?.weeklyDPlus || raceForm.weeklyDPlus,
       lthr: race.athleteMetrics?.lthr || raceForm.lthr,
+      lt1Hr: race.athleteMetrics?.lt1Hr || '',
+      lt2Hr: race.athleteMetrics?.lt2Hr || '',
       flatPace: race.athleteMetrics?.flatPace || raceForm.flatPace,
       uphillPace: race.athleteMetrics?.uphillPace || raceForm.uphillPace,
-      downhillPace: race.athleteMetrics?.downhillPace || raceForm.downhillPace
+      downhillPace: race.athleteMetrics?.downhillPace || raceForm.downhillPace,
     });
     setActiveTab('new-race');
   };
 
-  const handleDeleteRace = (id: string) => {
+  const handleDeleteRace = async (id: string) => {
     if (!confirm('Tem a certeza que deseja eliminar este plano de prova?')) return;
-    const updated = localStorageService.deleteRace(id);
-    setRaces(updated);
+    if (useSupabase && coachProfile) {
+      const { error } = await supabase.from('races').delete().eq('id', id);
+      if (!error) await loadFromSupabase(coachProfile.id, coachProfile.full_name || '');
+    } else {
+      setRaces(localStorageService.deleteRace(id));
+    }
   };
 
   const toggleRaceExpand = (raceId: string) => {
@@ -378,22 +703,15 @@ export default function CoachDashboard() {
     setTimeout(() => {
       const printContents = document.getElementById(`race-card-${raceId}`)?.innerHTML;
       if (!printContents) return;
-
       const originalContents = document.body.innerHTML;
-      document.body.innerHTML = `
-        <div style="font-family: sans-serif; padding: 20px; color: black; background: white;">
-          ${printContents}
-        </div>
-      `;
+      document.body.innerHTML = `<div style="font-family: sans-serif; padding: 20px; color: black; background: white;">${printContents}</div>`;
       window.print();
       document.body.innerHTML = originalContents;
       window.location.reload();
     }, 100);
   };
 
-  const filteredRaces = filterAthleteId === 'all'
-    ? races
-    : races.filter((r) => r.athleteId === filterAthleteId);
+  const filteredRaces = filterAthleteId === 'all' ? races : races.filter((r) => r.athleteId === filterAthleteId);
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 font-sans print:bg-white print:text-black">
@@ -409,8 +727,14 @@ export default function CoachDashboard() {
           </div>
 
           <div className="flex items-center gap-3">
-            <span className="hidden md:flex items-center gap-1.5 text-[11px] bg-amber-500/10 text-amber-300 border border-amber-500/20 px-2.5 py-1 rounded-full">
-              <HardDrive className="h-3 w-3" /> Modo Local Ativo
+            <span
+              className={`hidden md:flex items-center gap-1.5 text-[11px] px-2.5 py-1 rounded-full border ${
+                useSupabase
+                  ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/20'
+                  : 'bg-amber-500/10 text-amber-300 border-amber-500/20'
+              }`}
+            >
+              <HardDrive className="h-3 w-3" /> {useSupabase ? 'Supabase Ligado' : 'Modo Local'}
             </span>
 
             {coachProfile ? (
@@ -427,10 +751,10 @@ export default function CoachDashboard() {
               </div>
             ) : (
               <button
-                onClick={enterLocalMode}
+                onClick={() => setView('login')}
                 className="flex items-center gap-2 px-4 py-2 text-sm font-semibold text-slate-950 bg-emerald-400 hover:bg-emerald-300 rounded-xl shadow-lg transition-all"
               >
-                <LogIn className="h-4 w-4" /> Entrar no Painel
+                <LogIn className="h-4 w-4" /> Entrar
               </button>
             )}
           </div>
@@ -444,23 +768,23 @@ export default function CoachDashboard() {
               Plataforma Exclusiva para Treinadores de Trail
             </span>
             <h1 className="text-4xl sm:text-6xl font-black tracking-tight text-white">
-              Planos de Prova, Nutrição e Ritmos Cardíacos
+              Planos de Prova, Lactato, Nutrição e GPX
             </h1>
             <p className="text-slate-400 text-base sm:text-lg">
-              Faça a gestão dos seus atletas com análise de ficheiros .fit / .gz, estratégias de GPX e planos nutricionais.
+              Centralize a preparação de prova: análise de GPX por abastecimentos, curvas de lactato (LT1/LT2), carbo-loading e logística.
             </p>
             <div className="flex flex-wrap justify-center gap-4 pt-4">
               <button
-                onClick={enterLocalMode}
+                onClick={() => setView('login')}
                 className="px-6 py-3 bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold rounded-xl flex items-center gap-2 transition-all shadow-lg"
               >
-                Entrar em Modo Local (Testar Agora) <HardDrive className="h-4 w-4" />
+                Login Treinador (Supabase) <LogIn className="h-4 w-4" />
               </button>
               <button
-                onClick={() => setView('login')}
+                onClick={enterLocalMode}
                 className="px-6 py-3 bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold rounded-xl flex items-center gap-2 transition-all"
               >
-                Ecrã de Login <LogIn className="h-4 w-4" />
+                Modo Local <HardDrive className="h-4 w-4" />
               </button>
             </div>
           </div>
@@ -468,29 +792,30 @@ export default function CoachDashboard() {
 
         {view === 'login' && (
           <div className="fixed inset-0 bg-slate-950/80 backdrop-blur-sm z-50 flex items-center justify-center p-4">
-            <div className="bg-slate-900 border border-slate-800 p-6 sm:p-8 rounded-2xl max-w-md w-full shadow-2xl relative">
+            <div className="bg-slate-900 border border-slate-800 p-6 sm:p-8 rounded-2xl max-w-md w-full shadow-2xl relative space-y-4">
               <button onClick={() => setView('public')} className="absolute top-4 right-4 text-slate-400 hover:text-white">
                 <X className="h-5 w-5" />
               </button>
 
-              <div className="text-center mb-6">
+              <div className="text-center">
                 <h2 className="text-2xl font-bold text-white">Login de Treinador</h2>
-                <p className="text-xs text-amber-300 mt-1">Supabase em pausa — o acesso entra em Modo Local</p>
+                <p className="text-xs text-slate-400 mt-1">Entre com a conta criada no Supabase</p>
               </div>
 
               {errorMessage && (
-                <div className="mb-4 p-3 bg-red-500/10 border border-red-500/20 text-red-400 text-xs rounded-xl">
+                <div className="p-3 bg-red-500/10 border border-red-500/20 text-red-400 text-xs rounded-xl">
                   {errorMessage}
                 </div>
               )}
 
-              <form onSubmit={handleLogin} className="space-y-4">
+              <form onSubmit={handleLoginSubmit} className="space-y-4">
                 <div>
                   <label className="block text-xs font-medium text-slate-300 mb-1">Email</label>
                   <div className="relative">
                     <Mail className="absolute left-3 top-3 h-4 w-4 text-slate-500" />
                     <input
                       type="email"
+                      required
                       value={email}
                       onChange={(e) => setEmail(e.target.value)}
                       className="w-full bg-slate-950 border border-slate-800 rounded-xl pl-9 pr-4 py-2 text-sm text-white focus:outline-none focus:border-emerald-500"
@@ -505,6 +830,7 @@ export default function CoachDashboard() {
                     <Lock className="absolute left-3 top-3 h-4 w-4 text-slate-500" />
                     <input
                       type="password"
+                      required
                       value={password}
                       onChange={(e) => setPassword(e.target.value)}
                       className="w-full bg-slate-950 border border-slate-800 rounded-xl pl-9 pr-4 py-2 text-sm text-white focus:outline-none focus:border-emerald-500"
@@ -519,9 +845,17 @@ export default function CoachDashboard() {
                   className="w-full py-2.5 bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold rounded-xl flex items-center justify-center gap-2 transition-all shadow-lg"
                 >
                   {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <UserCheck className="h-4 w-4" />}
-                  Entrar em Modo Local
+                  Entrar no Supabase
                 </button>
               </form>
+
+              <button
+                type="button"
+                onClick={enterLocalMode}
+                className="w-full py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold rounded-xl transition-all"
+              >
+                Continuar em Modo Local (sem login)
+              </button>
             </div>
           </div>
         )}
@@ -575,10 +909,213 @@ export default function CoachDashboard() {
                 >
                   <Sparkles className="h-4 w-4" /> Criar Nova Prova & GPX
                 </button>
+
+                <button
+                  onClick={() => { setLactateSavedMsg(null); setActiveTab('lactate'); }}
+                  className={`w-full flex items-center gap-3 px-4 py-3 rounded-xl text-xs font-semibold transition-all ${
+                    activeTab === 'lactate'
+                      ? 'bg-emerald-500 text-slate-950 shadow-lg'
+                      : 'text-slate-300 hover:bg-slate-800/80 hover:text-white'
+                  }`}
+                >
+                  <FlaskConical className="h-4 w-4" /> Lactato (LT1 / LT2)
+                </button>
               </div>
             </div>
 
             <div className="md:col-span-3 space-y-6">
+              {/* MÓDULO DE LACTATO */}
+              {activeTab === 'lactate' && (
+                <div className="bg-slate-900 border border-slate-800 p-6 sm:p-8 rounded-2xl space-y-6 shadow-xl">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-slate-800 pb-4">
+                    <div>
+                      <span className="text-xs uppercase tracking-widest text-emerald-400 font-bold">Fisiologia & Limiares</span>
+                      <h2 className="text-xl font-bold text-white flex items-center gap-2">
+                        <FlaskConical className="h-5 w-5 text-emerald-400" /> Análise de Curva de Lactato (LT1 & LT2)
+                      </h2>
+                    </div>
+
+                    <div className="flex flex-wrap gap-3">
+                      <select
+                        value={lactateAthleteId}
+                        onChange={(e) => setLactateAthleteId(e.target.value)}
+                        className="bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white"
+                      >
+                        {athletes.length === 0 ? (
+                          <option value="">Sem atletas</option>
+                        ) : (
+                          athletes.map((a) => (
+                            <option key={a.id} value={a.id}>{a.full_name || a.name}</option>
+                          ))
+                        )}
+                      </select>
+
+                      <select
+                        value={lactateTestType}
+                        onChange={(e) => setLactateTestType(e.target.value as any)}
+                        className="bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white"
+                      >
+                        <option value="campo_subida">Teste Campo (Subida)</option>
+                        <option value="pista">Teste Pista</option>
+                        <option value="passadeira">Passadeira</option>
+                        <option value="estimado">Estimado</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  {/* Resumo de Limiares Calculados */}
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                    <div className="bg-slate-950 p-4 rounded-xl border border-emerald-500/30">
+                      <span className="text-[11px] text-emerald-400 uppercase font-bold block">LT1 (Limiar Aeróbio)</span>
+                      <p className="text-xl font-black text-white mt-1">
+                        {lactateResult.lt1Hr ? `${lactateResult.lt1Hr} bpm` : '—'}
+                      </p>
+                      <span className="text-xs text-slate-400">
+                        Lactato: {lactateResult.lt1Lactate ?? '—'} mmol/L • {lactateResult.lt1Pace ?? ''}
+                      </span>
+                    </div>
+
+                    <div className="bg-slate-950 p-4 rounded-xl border border-red-500/30">
+                      <span className="text-[11px] text-red-400 uppercase font-bold block">LT2 / LTHR (Limiar Anaeróbio)</span>
+                      <p className="text-xl font-black text-white mt-1">
+                        {lactateResult.lt2Hr ? `${lactateResult.lt2Hr} bpm` : '—'}
+                      </p>
+                      <span className="text-xs text-slate-400">
+                        Lactato: {lactateResult.lt2Lactate ?? '—'} mmol/L • {lactateResult.lt2Pace ?? ''}
+                      </span>
+                    </div>
+
+                    <div className="bg-slate-950 p-4 rounded-xl border border-teal-500/30">
+                      <span className="text-[11px] text-teal-300 uppercase font-bold block">Teto Hidratos Sugerido</span>
+                      <p className="text-xl font-black text-white mt-1">
+                        {lactateResult.recommendedMaxCarbsPerHour}g HC / hora
+                      </p>
+                      <span className="text-xs text-slate-400">
+                        Base: {lactateResult.baselineLactate} → Pico: {lactateResult.maxLactate} mmol/L
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* Tabela de Patamares */}
+                  <div className="bg-slate-950 rounded-xl border border-slate-800 overflow-x-auto">
+                    <table className="w-full text-xs text-left">
+                      <thead className="border-b border-slate-800 text-slate-400">
+                        <tr>
+                          <th className="py-3 px-4">Patamar</th>
+                          <th className="py-3 px-4">Ritmo / Velocidade</th>
+                          <th className="py-3 px-4">FC (bpm)</th>
+                          <th className="py-3 px-4">Lactato (mmol/L)</th>
+                          <th className="py-3 px-4">RPE</th>
+                          <th className="py-3 px-4 text-right">Ação</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {lactateStages.map((st) => (
+                          <tr key={st.id} className="border-b border-slate-900">
+                            <td className="py-2.5 px-4 font-semibold text-white">{st.label}</td>
+                            <td className="py-2.5 px-4 text-slate-300">{st.paceOrSpeed}</td>
+                            <td className="py-2.5 px-4 text-red-400 font-semibold">{st.heartRate} bpm</td>
+                            <td className="py-2.5 px-4 text-emerald-400 font-bold">{st.lactateMmol} mmol/L</td>
+                            <td className="py-2.5 px-4 text-slate-400">{st.rpe ?? '—'}/10</td>
+                            <td className="py-2.5 px-4 text-right">
+                              <button
+                                onClick={() => setLactateStages((prev) => prev.filter((x) => x.id !== st.id))}
+                                className="text-red-400 hover:text-red-300 p-1"
+                              >
+                                <Trash2 className="h-3.5 w-3.5 inline" />
+                              </button>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+
+                  {/* Adicionar Novo Patamar */}
+                  <div className="grid grid-cols-2 sm:grid-cols-6 gap-3 bg-slate-950 p-4 rounded-xl border border-slate-800 items-end">
+                    <div className="col-span-2 sm:col-span-1">
+                      <label className="block text-[11px] text-slate-400 mb-1">Patamar</label>
+                      <input
+                        type="text"
+                        placeholder="ex: Patamar 5"
+                        value={newStageForm.label}
+                        onChange={(e) => setNewStageForm({ ...newStageForm, label: e.target.value })}
+                        className="w-full bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] text-slate-400 mb-1">Ritmo/Vel</label>
+                      <input
+                        type="text"
+                        value={newStageForm.paceOrSpeed}
+                        onChange={(e) => setNewStageForm({ ...newStageForm, paceOrSpeed: e.target.value })}
+                        className="w-full bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] text-slate-400 mb-1">FC (bpm)</label>
+                      <input
+                        type="number"
+                        value={newStageForm.heartRate}
+                        onChange={(e) => setNewStageForm({ ...newStageForm, heartRate: e.target.value })}
+                        className="w-full bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] text-slate-400 mb-1">Lactato</label>
+                      <input
+                        type="text"
+                        value={newStageForm.lactateMmol}
+                        onChange={(e) => setNewStageForm({ ...newStageForm, lactateMmol: e.target.value })}
+                        className="w-full bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] text-slate-400 mb-1">RPE (1-10)</label>
+                      <input
+                        type="number"
+                        min={1}
+                        max={10}
+                        value={newStageForm.rpe}
+                        onChange={(e) => setNewStageForm({ ...newStageForm, rpe: e.target.value })}
+                        className="w-full bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-white"
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleAddLactateStage}
+                      className="bg-slate-800 hover:bg-slate-700 text-emerald-400 font-bold py-2 px-3 rounded-lg text-xs transition-all"
+                    >
+                      + Patamar
+                    </button>
+                  </div>
+
+                  {lactateSavedMsg && (
+                    <div className="p-3 bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 text-xs rounded-xl flex items-center gap-2">
+                      <CheckCircle2 className="h-4 w-4 text-emerald-400" /> {lactateSavedMsg}
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap gap-3">
+                    <button
+                      type="button"
+                      onClick={handleApplyLactateToFormAndSave}
+                      className="bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold px-5 py-3 rounded-xl text-xs flex items-center gap-2 transition-all shadow-lg"
+                    >
+                      <Sparkles className="h-4 w-4" /> Aplicar LT1/LT2 à Prova & Gravar Teste
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('new-race')}
+                      className="bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold px-4 py-3 rounded-xl text-xs transition-all"
+                    >
+                      Ir para Criar/Editar Prova →
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* PERFIL DO ATLETA */}
               {activeTab === 'athlete-profile' && selectedAthlete ? (
                 <div className="space-y-6">
                   <div className="bg-slate-900 border border-slate-800 p-6 sm:p-8 rounded-2xl space-y-6 shadow-xl">
@@ -647,7 +1184,6 @@ export default function CoachDashboard() {
                         .filter((r) => r.athleteId === selectedAthlete.id)
                         .map((race) => {
                           const isExpanded = expandedRaceIds[race.id];
-
                           return (
                             <div key={race.id} id={`race-card-${race.id}`} className="bg-slate-900 border border-slate-800 rounded-2xl p-6 space-y-4 shadow-xl">
                               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 cursor-pointer" onClick={() => toggleRaceExpand(race.id)}>
@@ -660,9 +1196,7 @@ export default function CoachDashboard() {
                                   </div>
                                   <p className="text-xs text-slate-400 mt-1">
                                     {race.distance} km • {race.elevation}m D+ •{' '}
-                                    {race.estimatedTotalTime && (
-                                      <strong className="text-teal-300">Est.: {race.estimatedTotalTime} • </strong>
-                                    )}
+                                    {race.estimatedTotalTime && <strong className="text-teal-300">Est.: {race.estimatedTotalTime} • </strong>}
                                     <strong className="text-emerald-400">{race.targetCarbsPerHour}g HC/h</strong>
                                   </p>
                                 </div>
@@ -685,54 +1219,23 @@ export default function CoachDashboard() {
                                   >
                                     <Trash2 className="h-3.5 w-3.5" /> Eliminar
                                   </button>
-                                  <span className="text-xs text-emerald-400 font-semibold flex items-center gap-1 ml-2">
-                                    {isExpanded ? 'Ocultar Detalhes' : 'Abrir Plano'}{' '}
-                                    <ChevronDown className={`h-4 w-4 transition-transform ${isExpanded ? 'rotate-180' : ''}`} />
-                                  </span>
                                 </div>
                               </div>
 
                               {isExpanded && (
-                                <div className="space-y-4 pt-4 border-t border-slate-800 animate-fadeIn">
-                                  {race.weatherEstimate && (
-                                    <div className="bg-slate-950 p-4 rounded-xl border border-blue-500/30 flex justify-between items-center text-xs">
-                                      <div className="flex items-center gap-2">
-                                        <CloudSun className="h-5 w-5 text-blue-400" />
-                                        <span className="text-slate-300">
-                                          Meteorologia Real: <strong>{race.weatherEstimate.condition}</strong> ({race.weatherEstimate.tempMin} / {race.weatherEstimate.tempMax})
-                                        </span>
-                                      </div>
+                                <div className="grid grid-cols-1 md:grid-cols-3 gap-3 pt-4 border-t border-slate-800">
+                                  {race.planSectors.map((sec, idx) => (
+                                    <div key={idx} className="bg-slate-950 p-3 rounded-xl border border-slate-800 text-xs space-y-1">
+                                      <strong className="text-emerald-400 block">{sec.sector}</strong>
+                                      <span className="text-slate-300 block">{sec.distanceKm}</span>
+                                      <span className="text-teal-300 block text-[11px]">
+                                        Duração: <strong>{sec.estimatedTimeFormatted}</strong> • Passagem: {sec.cumulativeTimeFormatted}
+                                      </span>
+                                      <p className="text-slate-400 text-[11px]"><strong>Terreno:</strong> {sec.terrain}</p>
+                                      <p className="text-red-400 text-[11px]"><strong>FC:</strong> {sec.heartRateZone}</p>
+                                      <p className="text-emerald-400 text-[11px]"><strong>Nutrição:</strong> {sec.carbsTarget}</p>
                                     </div>
-                                  )}
-
-                                  {race.preRaceNutrition && (
-                                    <div className="bg-slate-950 p-4 rounded-xl border border-emerald-500/30 space-y-2 text-xs">
-                                      <strong className="text-emerald-400 flex items-center gap-1.5">
-                                        <Apple className="h-4 w-4" /> Carbo-Loading (3 Dias Antes)
-                                      </strong>
-                                      <div className="grid grid-cols-1 sm:grid-cols-4 gap-2 text-[11px] text-slate-300">
-                                        <div className="bg-slate-900 p-2 rounded border border-slate-800"><strong>-3 Dias:</strong> {race.preRaceNutrition.dayMinus3}</div>
-                                        <div className="bg-slate-900 p-2 rounded border border-slate-800"><strong>-2 Dias:</strong> {race.preRaceNutrition.dayMinus2}</div>
-                                        <div className="bg-slate-900 p-2 rounded border border-slate-800"><strong>Véspera:</strong> {race.preRaceNutrition.dayMinus1}</div>
-                                        <div className="bg-slate-900 p-2 rounded border border-slate-800"><strong>Manhã:</strong> {race.preRaceNutrition.raceMorning}</div>
-                                      </div>
-                                    </div>
-                                  )}
-
-                                  <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-                                    {race.planSectors.map((sec, idx) => (
-                                      <div key={idx} className="bg-slate-950 p-3 rounded-xl border border-slate-800 text-xs space-y-1">
-                                        <strong className="text-emerald-400 block">{sec.sector}</strong>
-                                        <span className="text-slate-300 block">{sec.distanceKm}</span>
-                                        <span className="text-teal-300 block text-[11px]">
-                                          Tempo setor: <strong>{sec.estimatedTimeFormatted}</strong> (Acum.: {sec.cumulativeTimeFormatted})
-                                        </span>
-                                        <p className="text-slate-400 text-[11px] pt-1"><strong>Terreno:</strong> {sec.terrain}</p>
-                                        <p className="text-red-400 text-[11px]"><strong>FC:</strong> {sec.heartRateZone}</p>
-                                        <p className="text-emerald-400 text-[11px]"><strong>Nutrição:</strong> {sec.carbsTarget}</p>
-                                      </div>
-                                    ))}
-                                  </div>
+                                  ))}
                                 </div>
                               )}
                             </div>
@@ -743,11 +1246,12 @@ export default function CoachDashboard() {
                 </div>
               ) : null}
 
+              {/* LISTA DE ATLETAS */}
               {activeTab === 'athletes-list' && (
                 <div className="bg-slate-900 border border-slate-800 p-6 sm:p-8 rounded-2xl space-y-6 shadow-xl">
                   <div className="flex items-center justify-between border-b border-slate-800 pb-4">
                     <div>
-                      <span className="text-xs uppercase tracking-widest text-emerald-400 font-bold">Gestão de Equipa (Local)</span>
+                      <span className="text-xs uppercase tracking-widest text-emerald-400 font-bold">Gestão de Equipa</span>
                       <h2 className="text-xl font-bold text-white">Lista de Atletas ({athletes.length})</h2>
                     </div>
                     <button
@@ -760,7 +1264,7 @@ export default function CoachDashboard() {
 
                   {athletes.length === 0 ? (
                     <div className="p-12 text-center text-slate-500 text-xs italic">
-                      Ainda não tem atletas registados. Use o menu para adicionar.
+                      Ainda não tem atletas registados. Clique em "Adicionar Atleta" para começar.
                     </div>
                   ) : (
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -788,11 +1292,12 @@ export default function CoachDashboard() {
                 </div>
               )}
 
+              {/* NOVO ATLETA */}
               {activeTab === 'new-athlete' && (
                 <div className="bg-slate-900 border border-slate-800 p-6 sm:p-8 rounded-2xl space-y-6 shadow-xl max-w-2xl mx-auto">
                   <div className="flex items-center justify-between border-b border-slate-800 pb-4">
                     <div>
-                      <span className="text-xs uppercase tracking-widest text-emerald-400 font-bold">Novo Registo (Local)</span>
+                      <span className="text-xs uppercase tracking-widest text-emerald-400 font-bold">Novo Registo</span>
                       <h2 className="text-xl font-bold text-white">Registar Novo Atleta</h2>
                     </div>
                     <button onClick={() => setActiveTab('athletes-list')} className="text-xs text-slate-400 hover:text-white">← Voltar</button>
@@ -804,7 +1309,7 @@ export default function CoachDashboard() {
                       <input
                         type="text"
                         required
-                        placeholder="ex: Maria Costa"
+                        placeholder="ex: João Silva"
                         value={newAthlete.name}
                         onChange={(e) => setNewAthlete({ ...newAthlete, name: e.target.value })}
                         className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-sm text-white focus:outline-none focus:border-emerald-500"
@@ -886,19 +1391,20 @@ export default function CoachDashboard() {
                       className="w-full bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold py-3 rounded-xl text-xs flex items-center justify-center gap-2 transition-all shadow-lg"
                     >
                       {addingAthlete ? <Loader2 className="h-4 w-4 animate-spin" /> : <UserPlus className="h-4 w-4" />}
-                      Gravar Atleta Localmente
+                      Gravar Atleta
                     </button>
                   </form>
                 </div>
               )}
 
+              {/* CRIAR / EDITAR PROVA */}
               {activeTab === 'new-race' && (
                 <div className="bg-slate-900 border border-slate-800 p-6 sm:p-8 rounded-2xl space-y-8 shadow-xl">
                   <div className="flex items-center justify-between border-b border-slate-800 pb-4">
                     <div>
-                      <span className="text-xs uppercase tracking-widest text-emerald-400 font-bold">Configuração & Meteorologia</span>
+                      <span className="text-xs uppercase tracking-widest text-emerald-400 font-bold">GPX, Abastecimentos & Estratégia</span>
                       <h2 className="text-xl font-bold text-white">
-                        {editingRaceId ? 'Editar Prova & Estratégia' : 'Criar Nova Prova, Meteorologia & Estratégia'}
+                        {editingRaceId ? 'Editar Prova & Estratégia' : 'Criar Nova Prova & Estratégia'}
                       </h2>
                     </div>
                     <button onClick={() => setActiveTab('races-list')} className="text-xs text-slate-400 hover:text-white">← Voltar</button>
@@ -907,7 +1413,7 @@ export default function CoachDashboard() {
                   <form onSubmit={handleSaveRace} className="space-y-8">
                     <div className="space-y-4">
                       <h3 className="text-sm font-bold text-emerald-400 uppercase tracking-wide flex items-center gap-2">
-                        <Trophy className="h-4 w-4" /> 1. Detalhes da Prova, Localidade & Data
+                        <Trophy className="h-4 w-4" /> 1. Detalhes da Prova, Abastecimentos & GPX
                       </h3>
 
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -943,7 +1449,7 @@ export default function CoachDashboard() {
                         </div>
 
                         <div>
-                          <label className="block text-xs text-slate-400 mb-1">Localidade da Prova (para Meteorologia)</label>
+                          <label className="block text-xs text-slate-400 mb-1">Localidade da Prova (Meteorologia)</label>
                           <div className="relative">
                             <MapPin className="absolute left-3 top-2.5 h-4 w-4 text-slate-500" />
                             <input
@@ -996,6 +1502,19 @@ export default function CoachDashboard() {
                       </div>
 
                       <div>
+                        <label className="block text-xs text-slate-400 mb-1 flex items-center gap-1.5">
+                          <Flag className="h-3.5 w-3.5 text-emerald-400" /> Km dos Abastecimentos / Checkpoints (separados por vírgula)
+                        </label>
+                        <input
+                          type="text"
+                          placeholder="ex: 12, 25, 38 (deixe vazio para divisão automática 25% / 65% / 100%)"
+                          value={raceForm.checkpointsInput}
+                          onChange={(e) => setRaceForm({ ...raceForm, checkpointsInput: e.target.value })}
+                          className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-sm text-white focus:outline-none focus:border-emerald-500"
+                        />
+                      </div>
+
+                      <div>
                         <label className="block text-xs text-slate-400 mb-1">Ficheiro GPX do Percurso (Preenche automaticamente Km e D+)</label>
                         <input
                           type="file"
@@ -1011,6 +1530,7 @@ export default function CoachDashboard() {
                       </div>
                     </div>
 
+                    {/* Secção 2: .FIT / .GZ */}
                     <div className="bg-slate-950 p-5 rounded-2xl border border-emerald-500/30 space-y-4">
                       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                         <div>
@@ -1018,7 +1538,7 @@ export default function CoachDashboard() {
                             <Zap className="h-4 w-4" /> 2. Opcional: Importar Ficheiros de Treino (.FIT ou .GZ)
                           </h3>
                           <p className="text-[11px] text-slate-400 mt-0.5">
-                            Carregue ficheiros para preencher automaticamente as métricas fisiológicas abaixo.
+                            Carregue ficheiros de treino para calibrar ritmos, FC e volumes.
                           </p>
                         </div>
                         <label className="cursor-pointer bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 px-3 py-2 rounded-xl text-xs font-semibold flex items-center gap-2">
@@ -1035,7 +1555,7 @@ export default function CoachDashboard() {
 
                       {analyzingActivity && (
                         <div className="flex items-center gap-3 text-xs text-emerald-400 py-2">
-                          <Loader2 className="h-4 w-4 animate-spin" /> A analisar e a calcular médias reais...
+                          <Loader2 className="h-4 w-4 animate-spin" /> A analisar ficheiros...
                         </div>
                       )}
 
@@ -1056,47 +1576,15 @@ export default function CoachDashboard() {
                       )}
                     </div>
 
+                    {/* Secção 3: Métricas Fisiológicas & Limiares */}
                     <div className="space-y-6 pt-2">
                       <h3 className="text-sm font-bold text-emerald-400 uppercase tracking-wide flex items-center gap-2 border-t border-slate-800 pt-6">
-                        <Activity className="h-4 w-4" /> 3. Perfil Fisiológico e Métricas do Atleta
+                        <Activity className="h-4 w-4" /> 3. Perfil Fisiológico, Lactato & Ritmos
                       </h3>
-
-                      <div className="bg-slate-950 p-4 rounded-xl border border-slate-800 space-y-3">
-                        <span className="text-xs font-bold text-white uppercase tracking-wider block">Volume Médio Semanal</span>
-                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-                          <div>
-                            <label className="block text-[11px] text-slate-400 mb-1">Km / semana</label>
-                            <input
-                              type="text"
-                              value={raceForm.weeklyKm}
-                              onChange={(e) => setRaceForm({ ...raceForm, weeklyKm: e.target.value })}
-                              className="w-full bg-slate-900 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-emerald-500"
-                            />
-                          </div>
-                          <div>
-                            <label className="block text-[11px] text-slate-400 mb-1">Horas / semana</label>
-                            <input
-                              type="text"
-                              value={raceForm.weeklyHours}
-                              onChange={(e) => setRaceForm({ ...raceForm, weeklyHours: e.target.value })}
-                              className="w-full bg-slate-900 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-emerald-500"
-                            />
-                          </div>
-                          <div>
-                            <label className="block text-[11px] text-slate-400 mb-1">D+ semanal (m)</label>
-                            <input
-                              type="text"
-                              value={raceForm.weeklyDPlus}
-                              onChange={(e) => setRaceForm({ ...raceForm, weeklyDPlus: e.target.value })}
-                              className="w-full bg-slate-900 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-emerald-500"
-                            />
-                          </div>
-                        </div>
-                      </div>
 
                       <div className="bg-slate-950 p-4 rounded-xl border border-slate-800 space-y-4">
                         <span className="text-xs font-bold text-red-400 uppercase tracking-wider block flex items-center gap-1.5">
-                          <Heart className="h-3.5 w-3.5" /> Frequência Cardíaca & Zonas
+                          <Heart className="h-3.5 w-3.5" /> Frequência Cardíaca, Limiares (LT1/LT2) & Nutrição
                         </span>
 
                         <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
@@ -1106,16 +1594,7 @@ export default function CoachDashboard() {
                               type="number"
                               value={raceForm.restingHeartRate}
                               onChange={(e) => setRaceForm({ ...raceForm, restingHeartRate: e.target.value })}
-                              className="w-full bg-slate-900 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-emerald-500"
-                            />
-                          </div>
-                          <div>
-                            <label className="block text-[11px] text-slate-400 mb-1">FC Mínima (bpm)</label>
-                            <input
-                              type="number"
-                              value={raceForm.minHeartRate}
-                              onChange={(e) => setRaceForm({ ...raceForm, minHeartRate: e.target.value })}
-                              className="w-full bg-slate-900 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-emerald-500"
+                              className="w-full bg-slate-900 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white"
                             />
                           </div>
                           <div>
@@ -1124,62 +1603,38 @@ export default function CoachDashboard() {
                               type="number"
                               value={raceForm.maxHeartRate}
                               onChange={(e) => setRaceForm({ ...raceForm, maxHeartRate: e.target.value })}
-                              className="w-full bg-slate-900 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-emerald-500"
+                              className="w-full bg-slate-900 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white"
                             />
                           </div>
                           <div>
-                            <label className="block text-[11px] text-slate-400 mb-1">FC Máx Testada</label>
+                            <label className="block text-[11px] text-emerald-400 mb-1">LT1 (bpm)</label>
                             <input
                               type="number"
-                              value={raceForm.testedMaxHR}
-                              onChange={(e) => setRaceForm({ ...raceForm, testedMaxHR: e.target.value })}
-                              className="w-full bg-slate-900 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-emerald-500"
+                              placeholder="ex: 148"
+                              value={raceForm.lt1Hr}
+                              onChange={(e) => setRaceForm({ ...raceForm, lt1Hr: e.target.value })}
+                              className="w-full bg-slate-900 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[11px] text-red-400 mb-1">LTHR / LT2 (bpm)</label>
+                            <input
+                              type="number"
+                              value={raceForm.lthr}
+                              onChange={(e) => setRaceForm({ ...raceForm, lthr: e.target.value, lt2Hr: e.target.value })}
+                              className="w-full bg-slate-900 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white"
                             />
                           </div>
                         </div>
 
-                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2 border-t border-slate-900">
-                          <div>
-                            <label className="block text-[11px] text-slate-400 mb-1">Limiar de FC (LTHR - bpm)</label>
-                            <input
-                              type="number"
-                              value={raceForm.lthr}
-                              onChange={(e) => setRaceForm({ ...raceForm, lthr: e.target.value })}
-                              className="w-full bg-slate-900 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-emerald-500"
-                            />
-                          </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-2 border-t border-slate-900">
                           <div>
                             <label className="block text-[11px] text-emerald-400 mb-1">Alvo Hidratos (g HC/h)</label>
                             <input
                               type="number"
                               value={raceForm.targetCarbsPerHour}
                               onChange={(e) => setRaceForm({ ...raceForm, targetCarbsPerHour: e.target.value })}
-                              className="w-full bg-slate-900 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-emerald-500"
-                            />
-                          </div>
-                        </div>
-                      </div>
-
-                      <div className="bg-slate-950 p-4 rounded-xl border border-slate-800 space-y-4">
-                        <span className="text-xs font-bold text-emerald-400 uppercase tracking-wider block">Ritmo & Velocidade</span>
-
-                        <div className="grid grid-cols-2 sm:grid-cols-5 gap-4">
-                          <div>
-                            <label className="block text-[11px] text-slate-400 mb-1">Ritmo Médio</label>
-                            <input
-                              type="text"
-                              value={raceForm.avgPace}
-                              onChange={(e) => setRaceForm({ ...raceForm, avgPace: e.target.value })}
-                              className="w-full bg-slate-900 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-emerald-500"
-                            />
-                          </div>
-                          <div>
-                            <label className="block text-[11px] text-slate-400 mb-1">Velocidade Média</label>
-                            <input
-                              type="text"
-                              value={raceForm.avgSpeed}
-                              onChange={(e) => setRaceForm({ ...raceForm, avgSpeed: e.target.value })}
-                              className="w-full bg-slate-900 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-emerald-500"
+                              className="w-full bg-slate-900 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white"
                             />
                           </div>
                           <div>
@@ -1188,7 +1643,7 @@ export default function CoachDashboard() {
                               type="text"
                               value={raceForm.flatPace}
                               onChange={(e) => setRaceForm({ ...raceForm, flatPace: e.target.value })}
-                              className="w-full bg-slate-900 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-emerald-500"
+                              className="w-full bg-slate-900 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white"
                             />
                           </div>
                           <div>
@@ -1197,16 +1652,7 @@ export default function CoachDashboard() {
                               type="text"
                               value={raceForm.uphillPace}
                               onChange={(e) => setRaceForm({ ...raceForm, uphillPace: e.target.value })}
-                              className="w-full bg-slate-900 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-emerald-500"
-                            />
-                          </div>
-                          <div>
-                            <label className="block text-[11px] text-slate-400 mb-1">Ritmo em Descida</label>
-                            <input
-                              type="text"
-                              value={raceForm.downhillPace}
-                              onChange={(e) => setRaceForm({ ...raceForm, downhillPace: e.target.value })}
-                              className="w-full bg-slate-900 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-emerald-500"
+                              className="w-full bg-slate-900 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white"
                             />
                           </div>
                         </div>
@@ -1218,17 +1664,18 @@ export default function CoachDashboard() {
                       className="w-full bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold py-3.5 rounded-xl text-xs transition-all flex items-center justify-center gap-2 shadow-lg"
                     >
                       <Sparkles className="h-4 w-4" />
-                      {editingRaceId ? 'Guardar Alterações da Prova' : 'Gravar Plano Localmente'}
+                      {editingRaceId ? 'Guardar Alterações da Prova' : 'Gravar Plano de Prova'}
                     </button>
                   </form>
                 </div>
               )}
 
+              {/* LISTA DE PROVAS + MATERIAL OBRIGATÓRIO + DROP BAGS */}
               {activeTab === 'races-list' && (
                 <div className="space-y-6">
                   <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 border-b border-slate-800 pb-4 print:hidden">
                     <div>
-                      <span className="text-xs uppercase tracking-widest text-emerald-400 font-bold">Relatório & Histórico (Local)</span>
+                      <span className="text-xs uppercase tracking-widest text-emerald-400 font-bold">Relatório & Histórico</span>
                       <h2 className="text-xl font-bold text-white">Planos de Prova Ativos ({filteredRaces.length})</h2>
                     </div>
 
@@ -1236,7 +1683,7 @@ export default function CoachDashboard() {
                       <select
                         value={filterAthleteId}
                         onChange={(e) => setFilterAthleteId(e.target.value)}
-                        className="bg-slate-900 border border-slate-800 text-slate-200 text-xs rounded-xl px-3 py-2 focus:outline-none focus:border-emerald-500"
+                        className="bg-slate-900 border border-slate-800 text-slate-200 text-xs rounded-xl px-3 py-2"
                       >
                         <option value="all">Filtrar por Atleta: Todos</option>
                         {athletes.map((a) => (
@@ -1255,22 +1702,29 @@ export default function CoachDashboard() {
 
                   {filteredRaces.length === 0 ? (
                     <div className="bg-slate-900 border border-slate-800 p-12 rounded-2xl text-center text-slate-500 text-xs">
-                      Nenhuma prova encontrada para o filtro selecionado. Clique em "Nova Prova" para testar.
+                      Nenhuma prova encontrada. Clique em "Nova Prova" para criar o primeiro guião.
                     </div>
                   ) : (
                     filteredRaces.map((race) => {
                       const assignedAthlete = athletes.find((a) => a.id === race.athleteId);
                       const isExpanded = expandedRaceIds[race.id];
+                      const gearList = race.gearChecklist || DEFAULT_GEAR;
+                      const checkedCount = gearList.filter((g) => g.checked).length;
 
                       return (
                         <div key={race.id} id={`race-card-${race.id}`} className="bg-slate-900 border border-slate-800 rounded-2xl p-6 sm:p-8 space-y-6 shadow-xl print:bg-white print:text-black print:border-none print:shadow-none">
                           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-slate-800 pb-4 print:border-slate-300">
                             <div className="cursor-pointer flex-1" onClick={() => toggleRaceExpand(race.id)}>
-                              <div className="flex items-center gap-2">
+                              <div className="flex items-center gap-2 flex-wrap">
                                 <h3 className="text-2xl font-black text-white print:text-slate-900">{race.name}</h3>
-                                <span className="text-xs bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 px-2 py-0.5 rounded-full print:border-emerald-600 print:text-emerald-700">
+                                <span className="text-xs bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 px-2 py-0.5 rounded-full">
                                   Atleta: {assignedAthlete?.full_name || assignedAthlete?.name || 'Geral'}
                                 </span>
+                                {race.athleteMetrics?.lt1Hr && (
+                                  <span className="text-[11px] bg-teal-500/10 text-teal-300 border border-teal-500/20 px-2 py-0.5 rounded-full">
+                                    LT1: {race.athleteMetrics.lt1Hr} bpm
+                                  </span>
+                                )}
                               </div>
                               <p className="text-xs text-slate-400 mt-1 flex flex-wrap items-center gap-4 print:text-slate-600">
                                 <span><MapPin className="inline h-3 w-3 mr-1 text-emerald-400" />{race.location} ({race.date})</span>
@@ -1279,32 +1733,32 @@ export default function CoachDashboard() {
                                   <span className="text-teal-300 font-medium"><Clock className="inline h-3 w-3 mr-1" />Tempo Est.: {race.estimatedTotalTime}</span>
                                 )}
                                 <span><Apple className="inline h-3 w-3 mr-1 text-emerald-400" />{race.targetCarbsPerHour}g HC/h</span>
-                                <span><Heart className="inline h-3 w-3 mr-1 text-red-400" />FC Máx {race.maxHeartRate} bpm</span>
+                                <span><Heart className="inline h-3 w-3 mr-1 text-red-400" />LTHR {race.athleteMetrics?.lthr || '—'} bpm</span>
                               </p>
                             </div>
 
                             <div className="flex items-center gap-2 print:hidden">
                               <button
                                 onClick={() => printSingleRace(race.id)}
-                                className="px-3 py-1.5 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-400 rounded-lg text-xs flex items-center gap-1 transition-all shadow"
+                                className="px-3 py-1.5 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-400 rounded-lg text-xs flex items-center gap-1"
                               >
-                                <Printer className="h-3.5 w-3.5" /> PDF do Plano
+                                <Printer className="h-3.5 w-3.5" /> PDF
                               </button>
                               <button
                                 onClick={() => toggleRaceExpand(race.id)}
-                                className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg text-xs flex items-center gap-1 transition-all"
+                                className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg text-xs flex items-center gap-1"
                               >
                                 {isExpanded ? 'Ocultar' : 'Abrir'} <ChevronDown className={`h-3.5 w-3.5 transition-transform ${isExpanded ? 'rotate-180' : ''}`} />
                               </button>
                               <button
                                 onClick={() => handleEditRace(race)}
-                                className="p-2 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg text-xs flex items-center gap-1 transition-all"
+                                className="p-2 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg text-xs"
                               >
                                 <Edit2 className="h-3.5 w-3.5" />
                               </button>
                               <button
                                 onClick={() => handleDeleteRace(race.id)}
-                                className="p-2 bg-red-500/10 hover:bg-red-500/20 text-red-400 rounded-lg text-xs flex items-center gap-1 transition-all"
+                                className="p-2 bg-red-500/10 hover:bg-red-500/20 text-red-400 rounded-lg text-xs"
                               >
                                 <Trash2 className="h-3.5 w-3.5" />
                               </button>
@@ -1314,103 +1768,101 @@ export default function CoachDashboard() {
                           {(isExpanded || (typeof window !== 'undefined' && window.matchMedia('print').matches)) && (
                             <div className="space-y-6 animate-fadeIn">
                               {race.weatherEstimate && (
-                                <div className="bg-slate-950 p-4 rounded-xl border border-blue-500/30 print:border-slate-300 print:bg-slate-50 flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3">
+                                <div className="bg-slate-950 p-4 rounded-xl border border-blue-500/30 flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3">
                                   <div className="flex items-center gap-2.5">
                                     <CloudSun className="h-6 w-6 text-blue-400" />
                                     <div>
-                                      <span className="text-xs font-bold text-blue-400 uppercase tracking-wide block">Previsão Meteorológica Real em {race.location}</span>
-                                      <span className="text-xs text-slate-300 print:text-slate-700">
-                                        Condição: <strong>{race.weatherEstimate.condition}</strong> • Vento: {race.weatherEstimate.wind} • Humidade: {race.weatherEstimate.humidity}
+                                      <span className="text-xs font-bold text-blue-400 uppercase tracking-wide block">Meteorologia em {race.location}</span>
+                                      <span className="text-xs text-slate-300">
+                                        {race.weatherEstimate.condition} • Vento: {race.weatherEstimate.wind} • Humidade: {race.weatherEstimate.humidity}
                                       </span>
                                     </div>
                                   </div>
-                                  <div className="text-xs bg-blue-500/10 text-blue-300 border border-blue-500/20 px-3 py-1.5 rounded-lg print:bg-white print:border-slate-300">
-                                    Temperaturas: <strong>{race.weatherEstimate.tempMin} / {race.weatherEstimate.tempMax}</strong>
-                                  </div>
-                                </div>
-                              )}
-
-                              {race.athleteMetrics && (
-                                <div className="bg-slate-950 p-4 rounded-xl border border-slate-800 grid grid-cols-2 sm:grid-cols-4 gap-4 text-xs print:bg-slate-50 print:border-slate-300">
-                                  <div>
-                                    <span className="text-slate-500 print:text-slate-600 block">Volume Semanal</span>
-                                    <span className="text-white print:text-black font-medium">{race.athleteMetrics.weeklyKm} km | {race.athleteMetrics.weeklyHours}h</span>
-                                  </div>
-                                  <div>
-                                    <span className="text-slate-500 print:text-slate-600 block">Limiar (LTHR)</span>
-                                    <span className="text-red-400 font-medium">{race.athleteMetrics.lthr} bpm</span>
-                                  </div>
-                                  <div>
-                                    <span className="text-slate-500 print:text-slate-600 block">Ritmo Plano</span>
-                                    <span className="text-emerald-400 font-medium">{race.athleteMetrics.flatPace}</span>
-                                  </div>
-                                  <div>
-                                    <span className="text-slate-500 print:text-slate-600 block">Ritmo Subida</span>
-                                    <span className="text-emerald-400 font-medium">{race.athleteMetrics.uphillPace}</span>
+                                  <div className="text-xs bg-blue-500/10 text-blue-300 border border-blue-500/20 px-3 py-1.5 rounded-lg">
+                                    <strong>{race.weatherEstimate.tempMin} / {race.weatherEstimate.tempMax}</strong>
                                   </div>
                                 </div>
                               )}
 
                               {race.preRaceNutrition && (
-                                <div className="bg-slate-950 p-5 rounded-xl border border-emerald-500/30 print:border-slate-300 print:bg-slate-50 space-y-3">
+                                <div className="bg-slate-950 p-5 rounded-xl border border-emerald-500/30 space-y-3">
                                   <h4 className="text-xs font-bold text-emerald-400 uppercase tracking-wide flex items-center gap-2">
-                                    <Apple className="h-4 w-4" /> Plano Nutricional de Pré-Prova (Carbo-Loading - 3 Dias Antes)
+                                    <Apple className="h-4 w-4" /> Carbo-Loading Pré-Prova
                                   </h4>
                                   <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
-                                    <div className="bg-slate-900 p-3 rounded-lg border border-slate-800 print:bg-white print:border-slate-300">
+                                    <div className="bg-slate-900 p-3 rounded-lg border border-slate-800">
                                       <strong className="text-emerald-400 block mb-1">3 Dias Antes (-3)</strong>
-                                      <span className="text-slate-300 print:text-slate-700">{race.preRaceNutrition.dayMinus3}</span>
+                                      <span className="text-slate-300">{race.preRaceNutrition.dayMinus3}</span>
                                     </div>
-                                    <div className="bg-slate-900 p-3 rounded-lg border border-slate-800 print:bg-white print:border-slate-300">
+                                    <div className="bg-slate-900 p-3 rounded-lg border border-slate-800">
                                       <strong className="text-emerald-400 block mb-1">2 Dias Antes (-2)</strong>
-                                      <span className="text-slate-300 print:text-slate-700">{race.preRaceNutrition.dayMinus2}</span>
+                                      <span className="text-slate-300">{race.preRaceNutrition.dayMinus2}</span>
                                     </div>
-                                    <div className="bg-slate-900 p-3 rounded-lg border border-slate-800 print:bg-white print:border-slate-300">
+                                    <div className="bg-slate-900 p-3 rounded-lg border border-slate-800">
                                       <strong className="text-emerald-400 block mb-1">Véspera (-1)</strong>
-                                      <span className="text-slate-300 print:text-slate-700">{race.preRaceNutrition.dayMinus1}</span>
+                                      <span className="text-slate-300">{race.preRaceNutrition.dayMinus1}</span>
                                     </div>
-                                    <div className="bg-slate-900 p-3 rounded-lg border border-slate-800 print:bg-white print:border-slate-300">
+                                    <div className="bg-slate-900 p-3 rounded-lg border border-slate-800">
                                       <strong className="text-emerald-400 block mb-1">Manhã da Prova</strong>
-                                      <span className="text-slate-300 print:text-slate-700">{race.preRaceNutrition.raceMorning}</span>
+                                      <span className="text-slate-300">{race.preRaceNutrition.raceMorning}</span>
                                     </div>
                                   </div>
                                 </div>
                               )}
 
+                              {/* Setores da Prova */}
                               <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                                 {race.planSectors.map((sec, idx) => (
-                                  <div key={idx} className="bg-slate-950 p-4 rounded-xl border border-slate-800 space-y-3 print:bg-slate-50 print:border-slate-300">
-                                    <span className="text-xs font-bold text-emerald-400 uppercase tracking-wider block">
-                                      {sec.sector}
-                                    </span>
-                                    <div className="text-xs text-slate-300 print:text-slate-800 font-medium">{sec.distanceKm}</div>
+                                  <div key={idx} className="bg-slate-950 p-4 rounded-xl border border-slate-800 space-y-2.5 text-xs">
+                                    <span className="font-bold text-emerald-400 uppercase tracking-wider block">{sec.sector}</span>
+                                    <div className="text-slate-200 font-semibold">{sec.distanceKm}</div>
                                     {sec.estimatedTimeFormatted && (
                                       <div className="text-[11px] text-teal-300 font-semibold">
-                                        Duração troço: {sec.estimatedTimeFormatted} • Passagem: {sec.cumulativeTimeFormatted}
+                                        Troço: {sec.estimatedTimeFormatted} • ETA: {sec.cumulativeTimeFormatted}
                                       </div>
                                     )}
-
-                                    <div className="space-y-2 pt-2 border-t border-slate-900 print:border-slate-200 text-xs">
-                                      <div>
-                                        <span className="text-slate-500 print:text-slate-600 block">Terreno & Pacing</span>
-                                        <span className="text-slate-200 print:text-slate-900">{sec.terrain}</span>
-                                      </div>
-                                      <div>
-                                        <span className="text-slate-500 print:text-slate-600 block">Ritmo Cardíaco Recomendado</span>
-                                        <span className="text-red-400 font-medium">{sec.heartRateZone}</span>
-                                      </div>
-                                      <div>
-                                        <span className="text-slate-500 print:text-slate-600 block">Estratégia Nutricional (HC/h)</span>
-                                        <span className="text-emerald-400 font-medium">{sec.carbsTarget} ({sec.hydration})</span>
-                                      </div>
-                                      <div className="bg-slate-900/80 p-2.5 rounded-lg border border-slate-800 print:bg-white print:border-slate-200 text-[11px] text-slate-400 print:text-slate-700 mt-2">
-                                        <Apple className="h-3 w-3 text-emerald-400 inline mr-1" />
+                                    <div className="space-y-1.5 pt-2 border-t border-slate-900">
+                                      <div><span className="text-slate-500 block">Altimetria</span><span className="text-slate-200">{sec.terrain}</span></div>
+                                      <div><span className="text-slate-500 block">FC Alvo</span><span className="text-red-400 font-medium">{sec.heartRateZone}</span></div>
+                                      <div><span className="text-slate-500 block">Hidratos & Líquidos</span><span className="text-emerald-400 font-medium">{sec.carbsTarget} • {sec.hydration}</span></div>
+                                      <div className="bg-slate-900/80 p-2 rounded-lg border border-slate-800 text-[11px] text-slate-400">
                                         {sec.nutritionTips}
                                       </div>
                                     </div>
                                   </div>
                                 ))}
                               </div>
+
+                              {/* Checklist de Material Obrigatório */}
+                              <div className="bg-slate-950 p-4 rounded-xl border border-slate-800 space-y-3 print:hidden">
+                                <div className="flex items-center justify-between">
+                                  <h4 className="text-xs font-bold text-emerald-400 uppercase flex items-center gap-1.5">
+                                    <ClipboardCheck className="h-4 w-4" /> Checklist Material Obrigatório ({checkedCount}/{gearList.length})
+                                  </h4>
+                                </div>
+                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                                  {gearList.map((g) => (
+                                    <label
+                                      key={g.id}
+                                      onClick={() => toggleGearItem(race, g.id)}
+                                      className="flex items-center gap-2.5 text-xs bg-slate-900 p-2.5 rounded-lg border border-slate-800 cursor-pointer hover:border-slate-700"
+                                    >
+                                      <input
+                                        type="checkbox"
+                                        checked={g.checked}
+                                        onChange={() => {}}
+                                        className="rounded accent-emerald-500"
+                                      />
+                                      <span className={g.checked ? 'line-through text-slate-500' : 'text-slate-200'}>
+                                        {g.item}
+                                      </span>
+                                    </label>
+                                  ))}
+                                </div>
+                              </div>
+
+                              {/* Drop Bags / Assistência */}
+                              <DropBagSection race={race} onAddBag={handleAddDropBag} />
                             </div>
                           )}
                         </div>
@@ -1423,6 +1875,78 @@ export default function CoachDashboard() {
           </div>
         )}
       </main>
+    </div>
+  );
+}
+
+function DropBagSection({
+  race,
+  onAddBag,
+}: {
+  race: Race;
+  onAddBag: (race: Race, km: string, station: string, items: string) => Promise<void>;
+}) {
+  const [km, setKm] = useState('');
+  const [station, setStation] = useState('');
+  const [items, setItems] = useState('');
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await onAddBag(race, km, station, items);
+    setKm('');
+    setStation('');
+    setItems('');
+  };
+
+  return (
+    <div className="bg-slate-950 p-4 rounded-xl border border-slate-800 space-y-3 print:hidden">
+      <h4 className="text-xs font-bold text-teal-300 uppercase flex items-center gap-1.5">
+        <Backpack className="h-4 w-4" /> Drop Bags / Postos de Assistência
+      </h4>
+
+      {(race.dropBags || []).length > 0 && (
+        <div className="space-y-2">
+          {(race.dropBags || []).map((b) => (
+            <div key={b.id} className="text-xs bg-slate-900 p-2.5 rounded-lg border border-slate-800 flex flex-wrap justify-between gap-2">
+              <span>
+                <strong className="text-emerald-400">Km {b.km}</strong> — <strong className="text-white">{b.stationName}</strong>
+              </span>
+              <span className="text-slate-300">{b.itemsToLeave}</span>
+            </div>
+          ))}
+        </div>
+      )}
+
+      <form onSubmit={handleSubmit} className="grid grid-cols-1 sm:grid-cols-4 gap-2 pt-1">
+        <input
+          type="number"
+          step="0.1"
+          placeholder="Km (ex: 24)"
+          value={km}
+          onChange={(e) => setKm(e.target.value)}
+          className="bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-white"
+        />
+        <input
+          type="text"
+          placeholder="Posto / Saco (ex: Saco Vida)"
+          value={station}
+          onChange={(e) => setStation(e.target.value)}
+          className="bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-white"
+        />
+        <input
+          type="text"
+          placeholder="O que deixar (ex: meias + 4 géis)"
+          value={items}
+          onChange={(e) => setItems(e.target.value)}
+          className="bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-white"
+        />
+        <button
+          type="submit"
+          className="bg-slate-800 hover:bg-slate-700 text-emerald-400 font-bold py-1.5 px-3 rounded-lg text-xs"
+        >
+          + Adicionar Assistência
+        </button>
+      </form>
     </div>
   );
 }
