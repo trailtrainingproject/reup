@@ -37,7 +37,7 @@ import {
   HardDrive
 } from 'lucide-react';
 import { Race } from '../types/trailx';
-import { buildRaceSectorsFromGPX } from '../lib/gpx-analyzer';
+import { analyzeGPX, buildRaceSectorsFromGPX } from '../lib/gpx-analyzer';
 import { parseActivityFiles } from '../lib/fit-analyzer';
 import { fetchWeatherEstimate } from '../lib/weather';
 import { generatePreRaceNutrition } from '../lib/nutrition';
@@ -98,7 +98,9 @@ export default function CoachDashboard() {
   });
 
   const [gpxFile, setGpxFile] = useState<File | null>(null);
+  const [gpxSummaryMsg, setGpxSummaryMsg] = useState<string | null>(null);
   const [activityFiles, setActivityFiles] = useState<File[]>([]);
+  const [fitSummaryMsg, setFitSummaryMsg] = useState<string | null>(null);
   const [analyzingActivity, setAnalyzingActivity] = useState(false);
 
   useEffect(() => {
@@ -194,16 +196,42 @@ export default function CoachDashboard() {
     setView('public');
   };
 
+  const handleGpxFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0] || null;
+    setGpxFile(file);
+    setGpxSummaryMsg(null);
+    if (!file) return;
+
+    try {
+      const text = await file.text();
+      const stats = analyzeGPX(text);
+
+      setRaceForm((prev) => ({
+        ...prev,
+        name: prev.name.trim() ? prev.name : file.name.replace(/\.gpx$/i, '').replace(/[_-]+/g, ' '),
+        distance: String(stats.totalDistanceKm),
+        elevation: String(stats.totalElevationGain)
+      }));
+
+      setGpxSummaryMsg(
+        `GPX lido: ${stats.totalDistanceKm} km | +${stats.totalElevationGain}m D+ / -${stats.totalElevationLoss}m D- (${stats.pointsCount} pontos)`
+      );
+    } catch (err: any) {
+      setGpxSummaryMsg(`Erro ao ler GPX: ${err.message || 'ficheiro inválido'}`);
+    }
+  };
+
   const handleActivityFilesUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(e.target.files || []);
     if (files.length === 0) return;
 
     setActivityFiles(files);
     setAnalyzingActivity(true);
+    setFitSummaryMsg(null);
 
     try {
       const summary = await parseActivityFiles(files);
-      if (summary) {
+      if (summary && summary.filesProcessed > 0) {
         setRaceForm((prev) => ({
           ...prev,
           weeklyKm: summary.weeklyKm,
@@ -219,9 +247,15 @@ export default function CoachDashboard() {
           uphillPace: summary.uphillPace,
           downhillPace: summary.downhillPace
         }));
+        setFitSummaryMsg(
+          `${summary.filesProcessed} treino(s) lido(s): ${summary.totalSampleKm} km, +${summary.totalSampleDPlus}m D+, Ritmo médio ${summary.avgPace}, FC Máx ${summary.maxHeartRate} bpm`
+        );
+      } else {
+        setFitSummaryMsg('Não foi possível extrair sessões válidas deste(s) ficheiro(s) .FIT/.GZ.');
       }
     } catch (err) {
       console.error('Erro ao processar ficheiros:', err);
+      setFitSummaryMsg('Erro técnico ao interpretar os ficheiros .FIT.');
     } finally {
       setAnalyzingActivity(false);
     }
@@ -297,12 +331,16 @@ export default function CoachDashboard() {
     setRaces(updatedRaces);
     setEditingRaceId(null);
     setGpxFile(null);
+    setGpxSummaryMsg(null);
     setActivityFiles([]);
+    setFitSummaryMsg(null);
     setActiveTab('races-list');
   };
 
   const handleEditRace = (race: Race) => {
     setEditingRaceId(race.id);
+    setGpxSummaryMsg(null);
+    setFitSummaryMsg(null);
     setRaceForm({
       ...raceForm,
       name: race.name,
@@ -528,7 +566,7 @@ export default function CoachDashboard() {
                 </button>
 
                 <button
-                  onClick={() => { setEditingRaceId(null); setActiveTab('new-race'); }}
+                  onClick={() => { setEditingRaceId(null); setGpxSummaryMsg(null); setFitSummaryMsg(null); setActiveTab('new-race'); }}
                   className={`w-full flex items-center gap-3 px-4 py-3 rounded-xl text-xs font-semibold transition-all ${
                     activeTab === 'new-race'
                       ? 'bg-emerald-500 text-slate-950 shadow-lg'
@@ -958,13 +996,18 @@ export default function CoachDashboard() {
                       </div>
 
                       <div>
-                        <label className="block text-xs text-slate-400 mb-1">Ficheiro GPX do Percurso (Análise Real de D+ por Setor)</label>
+                        <label className="block text-xs text-slate-400 mb-1">Ficheiro GPX do Percurso (Preenche automaticamente Km e D+)</label>
                         <input
                           type="file"
                           accept=".gpx"
-                          onChange={(e) => setGpxFile(e.target.files?.[0] || null)}
+                          onChange={handleGpxFileUpload}
                           className="block w-full text-xs text-slate-400 file:mr-4 file:py-2 file:px-4 file:rounded-xl file:border-0 file:text-xs file:font-semibold file:bg-slate-800 file:text-emerald-400 cursor-pointer"
                         />
+                        {gpxSummaryMsg && (
+                          <p className="text-xs text-emerald-400 mt-2 flex items-center gap-1.5">
+                            <CheckCircle2 className="h-3.5 w-3.5" /> {gpxSummaryMsg}
+                          </p>
+                        )}
                       </div>
                     </div>
 
@@ -1004,6 +1047,12 @@ export default function CoachDashboard() {
                             </span>
                           ))}
                         </div>
+                      )}
+
+                      {fitSummaryMsg && !analyzingActivity && (
+                        <p className="text-xs text-emerald-400 pt-1 flex items-center gap-1.5">
+                          <CheckCircle2 className="h-3.5 w-3.5" /> {fitSummaryMsg}
+                        </p>
                       )}
                     </div>
 
@@ -1114,7 +1163,7 @@ export default function CoachDashboard() {
                       <div className="bg-slate-950 p-4 rounded-xl border border-slate-800 space-y-4">
                         <span className="text-xs font-bold text-emerald-400 uppercase tracking-wider block">Ritmo & Velocidade</span>
 
-                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
+                        <div className="grid grid-cols-2 sm:grid-cols-5 gap-4">
                           <div>
                             <label className="block text-[11px] text-slate-400 mb-1">Ritmo Médio</label>
                             <input
@@ -1148,6 +1197,15 @@ export default function CoachDashboard() {
                               type="text"
                               value={raceForm.uphillPace}
                               onChange={(e) => setRaceForm({ ...raceForm, uphillPace: e.target.value })}
+                              className="w-full bg-slate-900 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-emerald-500"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[11px] text-slate-400 mb-1">Ritmo em Descida</label>
+                            <input
+                              type="text"
+                              value={raceForm.downhillPace}
+                              onChange={(e) => setRaceForm({ ...raceForm, downhillPace: e.target.value })}
                               className="w-full bg-slate-900 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-emerald-500"
                             />
                           </div>
@@ -1187,7 +1245,7 @@ export default function CoachDashboard() {
                       </select>
 
                       <button
-                        onClick={() => { setEditingRaceId(null); setActiveTab('new-race'); }}
+                        onClick={() => { setEditingRaceId(null); setGpxSummaryMsg(null); setFitSummaryMsg(null); setActiveTab('new-race'); }}
                         className="bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold px-3 py-2 rounded-xl text-xs flex items-center gap-1.5 transition-all"
                       >
                         <Sparkles className="h-3.5 w-3.5" /> Nova Prova
