@@ -96,7 +96,7 @@ export default function CoachDashboard() {
     location: 'Penacova',
     distance: '',
     elevation: '',
-    checkpointsInput: '', // ex: "12, 28"
+    checkpointsInput: '',
     athleteId: '',
     targetCarbsPerHour: '60',
     maxHeartRate: '185',
@@ -590,6 +590,22 @@ export default function CoachDashboard() {
     await persistRaceUpdates({ ...race, dropBags: nextBags });
   };
 
+  const handleSavePostRaceReview = async (
+    race: Race,
+    reviewData: {
+      actualTotalTime: string;
+      stomachRating: number;
+      legsRating: number;
+      pacingRating: number;
+      notes: string;
+    }
+  ) => {
+    await persistRaceUpdates({
+      ...race,
+      postRaceReview: reviewData,
+    });
+  };
+
   // Lógica de Lactato
   const lactateResult: LactateAnalysisResult = analyzeLactateCurve(lactateStages);
 
@@ -771,7 +787,7 @@ export default function CoachDashboard() {
               Planos de Prova, Lactato, Nutrição e GPX
             </h1>
             <p className="text-slate-400 text-base sm:text-lg">
-              Centralize a preparação de prova: análise de GPX por abastecimentos, curvas de lactato (LT1/LT2), carbo-loading e logística.
+              Centralize a preparação e análise pós-prova: leitura de GPX por abastecimentos, curvas de lactato (LT1/LT2), carbo-loading e balanço real.
             </p>
             <div className="flex flex-wrap justify-center gap-4 pt-4">
               <button
@@ -963,7 +979,6 @@ export default function CoachDashboard() {
                     </div>
                   </div>
 
-                  {/* Resumo de Limiares Calculados */}
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                     <div className="bg-slate-950 p-4 rounded-xl border border-emerald-500/30">
                       <span className="text-[11px] text-emerald-400 uppercase font-bold block">LT1 (Limiar Aeróbio)</span>
@@ -996,7 +1011,6 @@ export default function CoachDashboard() {
                     </div>
                   </div>
 
-                  {/* Tabela de Patamares */}
                   <div className="bg-slate-950 rounded-xl border border-slate-800 overflow-x-auto">
                     <table className="w-full text-xs text-left">
                       <thead className="border-b border-slate-800 text-slate-400">
@@ -1031,7 +1045,6 @@ export default function CoachDashboard() {
                     </table>
                   </div>
 
-                  {/* Adicionar Novo Patamar */}
                   <div className="grid grid-cols-2 sm:grid-cols-6 gap-3 bg-slate-950 p-4 rounded-xl border border-slate-800 items-end">
                     <div className="col-span-2 sm:col-span-1">
                       <label className="block text-[11px] text-slate-400 mb-1">Patamar</label>
@@ -1530,7 +1543,6 @@ export default function CoachDashboard() {
                       </div>
                     </div>
 
-                    {/* Secção 2: .FIT / .GZ */}
                     <div className="bg-slate-950 p-5 rounded-2xl border border-emerald-500/30 space-y-4">
                       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                         <div>
@@ -1576,7 +1588,6 @@ export default function CoachDashboard() {
                       )}
                     </div>
 
-                    {/* Secção 3: Métricas Fisiológicas & Limiares */}
                     <div className="space-y-6 pt-2">
                       <h3 className="text-sm font-bold text-emerald-400 uppercase tracking-wide flex items-center gap-2 border-t border-slate-800 pt-6">
                         <Activity className="h-4 w-4" /> 3. Perfil Fisiológico, Lactato & Ritmos
@@ -1670,7 +1681,7 @@ export default function CoachDashboard() {
                 </div>
               )}
 
-              {/* LISTA DE PROVAS + MATERIAL OBRIGATÓRIO + DROP BAGS */}
+              {/* LISTA DE PROVAS + MATERIAL OBRIGATÓRIO + DROP BAGS + PÓS-PROVA */}
               {activeTab === 'races-list' && (
                 <div className="space-y-6">
                   <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 border-b border-slate-800 pb-4 print:hidden">
@@ -1723,6 +1734,11 @@ export default function CoachDashboard() {
                                 {race.athleteMetrics?.lt1Hr && (
                                   <span className="text-[11px] bg-teal-500/10 text-teal-300 border border-teal-500/20 px-2 py-0.5 rounded-full">
                                     LT1: {race.athleteMetrics.lt1Hr} bpm
+                                  </span>
+                                )}
+                                {race.postRaceReview?.actualTotalTime && (
+                                  <span className="text-[11px] bg-amber-500/10 text-amber-300 border border-amber-500/20 px-2 py-0.5 rounded-full">
+                                    Concluída: {race.postRaceReview.actualTotalTime}
                                   </span>
                                 )}
                               </div>
@@ -1810,7 +1826,6 @@ export default function CoachDashboard() {
                                 </div>
                               )}
 
-                              {/* Setores da Prova */}
                               <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                                 {race.planSectors.map((sec, idx) => (
                                   <div key={idx} className="bg-slate-950 p-4 rounded-xl border border-slate-800 space-y-2.5 text-xs">
@@ -1833,7 +1848,6 @@ export default function CoachDashboard() {
                                 ))}
                               </div>
 
-                              {/* Checklist de Material Obrigatório */}
                               <div className="bg-slate-950 p-4 rounded-xl border border-slate-800 space-y-3 print:hidden">
                                 <div className="flex items-center justify-between">
                                   <h4 className="text-xs font-bold text-emerald-400 uppercase flex items-center gap-1.5">
@@ -1861,8 +1875,9 @@ export default function CoachDashboard() {
                                 </div>
                               </div>
 
-                              {/* Drop Bags / Assistência */}
                               <DropBagSection race={race} onAddBag={handleAddDropBag} />
+
+                              <PostRaceReviewSection race={race} onSaveReview={handleSavePostRaceReview} />
                             </div>
                           )}
                         </div>
@@ -1946,6 +1961,152 @@ function DropBagSection({
         >
           + Adicionar Assistência
         </button>
+      </form>
+    </div>
+  );
+}
+
+function PostRaceReviewSection({
+  race,
+  onSaveReview,
+}: {
+  race: Race;
+  onSaveReview: (
+    race: Race,
+    review: {
+      actualTotalTime: string;
+      stomachRating: number;
+      legsRating: number;
+      pacingRating: number;
+      notes: string;
+    }
+  ) => Promise<void>;
+}) {
+  const existing = race.postRaceReview;
+  const [actualTotalTime, setActualTotalTime] = useState(existing?.actualTotalTime || '');
+  const [stomachRating, setStomachRating] = useState<number>(existing?.stomachRating || 4);
+  const [legsRating, setLegsRating] = useState<number>(existing?.legsRating || 4);
+  const [pacingRating, setPacingRating] = useState<number>(existing?.pacingRating || 4);
+  const [notes, setNotes] = useState(existing?.notes || '');
+  const [savedNotice, setSavedNotice] = useState(false);
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await onSaveReview(race, {
+      actualTotalTime: actualTotalTime.trim(),
+      stomachRating,
+      legsRating,
+      pacingRating,
+      notes: notes.trim(),
+    });
+    setSavedNotice(true);
+    setTimeout(() => setSavedNotice(false), 2500);
+  };
+
+  return (
+    <div className="bg-slate-950 p-4 rounded-xl border border-slate-800 space-y-4 print:hidden">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h4 className="text-xs font-bold text-amber-300 uppercase flex items-center gap-1.5">
+          <Trophy className="h-4 w-4" /> Balanço Pós-Prova (Previsto vs. Realizado)
+        </h4>
+        <div className="text-[11px] text-slate-400">
+          Tempo Previsto: <strong className="text-teal-300">{race.estimatedTotalTime || '—'}</strong>
+          {actualTotalTime && (
+            <>
+              {' '}• Realizado: <strong className="text-white">{actualTotalTime}</strong>
+            </>
+          )}
+        </div>
+      </div>
+
+      <form onSubmit={handleSubmit} className="space-y-3 text-xs">
+        <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
+          <div>
+            <label className="block text-[11px] text-slate-400 mb-1">Tempo Real (ex: 6h42m)</label>
+            <input
+              type="text"
+              placeholder="ex: 6h42m"
+              value={actualTotalTime}
+              onChange={(e) => setActualTotalTime(e.target.value)}
+              className="w-full bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-white"
+            />
+          </div>
+
+          <div>
+            <label className="block text-[11px] text-slate-400 mb-1">Estômago / GI (1-5)</label>
+            <select
+              value={stomachRating}
+              onChange={(e) => setStomachRating(Number(e.target.value))}
+              className="w-full bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-white"
+            >
+              <option value={1}>1 - Problemas GI graves</option>
+              <option value={2}>2 - Desconforto frequente</option>
+              <option value={3}>3 - Aceitável / ajustável</option>
+              <option value={4}>4 - Boa tolerância</option>
+              <option value={5}>5 - Impecável</option>
+            </select>
+          </div>
+
+          <div>
+            <label className="block text-[11px] text-slate-400 mb-1">Pernas / Fadiga (1-5)</label>
+            <select
+              value={legsRating}
+              onChange={(e) => setLegsRating(Number(e.target.value))}
+              className="w-full bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-white"
+            >
+              <option value={1}>1 - Bloqueio / cãibras severas</option>
+              <option value={2}>2 - Muito pesadas cedo</option>
+              <option value={3}>3 - Fadiga normal de prova</option>
+              <option value={4}>4 - Bons sinais até ao fim</option>
+              <option value={5}>5 - Fortíssimas do início ao fim</option>
+            </select>
+          </div>
+
+          <div>
+            <label className="block text-[11px] text-slate-400 mb-1">Gestão Ritmo (1-5)</label>
+            <select
+              value={pacingRating}
+              onChange={(e) => setPacingRating(Number(e.target.value))}
+              className="w-full bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-white"
+            >
+              <option value={1}>1 - Quebrou muito</option>
+              <option value={2}>2 - Começou demasiado forte</option>
+              <option value={3}>3 - Razoável</option>
+              <option value={4}>4 - Bem gerido</option>
+              <option value={5}>5 - Execução cirúrgica</option>
+            </select>
+          </div>
+        </div>
+
+        <div>
+          <label className="block text-[11px] text-slate-400 mb-1">Notas Pós-Prova & Ajustes Futuros</label>
+          <textarea
+            rows={2}
+            placeholder="ex: Hidratos bem tolerados até aos 30 km; falta de força nas descidas finais; rever ritmo de descida e hidratação no calor."
+            value={notes}
+            onChange={(e) => setNotes(e.target.value)}
+            className="w-full bg-slate-900 border border-slate-800 rounded-lg px-3 py-2 text-xs text-white"
+          />
+        </div>
+
+        <div className="flex items-center justify-between gap-3">
+          {savedNotice ? (
+            <span className="text-xs text-emerald-400 flex items-center gap-1.5">
+              <CheckCircle2 className="h-3.5 w-3.5" /> Balanço pós-prova guardado!
+            </span>
+          ) : (
+            <span className="text-[11px] text-slate-500">
+              Alvo definido: {race.targetCarbsPerHour}g HC/h • LTHR {race.athleteMetrics?.lthr || '—'} bpm
+            </span>
+          )}
+
+          <button
+            type="submit"
+            className="bg-amber-400 hover:bg-amber-300 text-slate-950 font-bold py-1.5 px-4 rounded-lg text-xs transition-all"
+          >
+            Guardar Balanço
+          </button>
+        </div>
       </form>
     </div>
   );
