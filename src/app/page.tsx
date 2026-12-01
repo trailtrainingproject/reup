@@ -135,7 +135,7 @@ export function getSectorNutritionForRace(race: Race, sector: any, sectorIndex: 
   const tempMaxCelsius = extractTempMaxCelsius(race.weatherEstimate?.tempMax);
   const conditionText = `${race.weatherEstimate?.condition || ''} ${race.weatherEstimate?.humidity || ''}`.toLowerCase();
   const isHotOrHumid =
-    (tempMaxCelsius !== undefined && tempMaxCelsius >= 24) ||
+    isHotOrHumid: isHotOrHumid || (sectorIndex >= 2 && (tempMaxCelsius ?? 18) >= 21),
     conditionText.includes('calor') ||
     conditionText.includes('quente') ||
     conditionText.includes('húmid') ||
