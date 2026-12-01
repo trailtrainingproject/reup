@@ -863,7 +863,7 @@ export default function CoachDashboard() {
   const activeAthleteName = activeAthleteRace
     ? athletes.find((a) => a.id === activeAthleteRace.athleteId)?.full_name ||
       athletes.find((a) => a.id === activeAthleteRace.athleteId)?.name
-    
+    : undefined;
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 font-sans print:bg-white print:text-black">
