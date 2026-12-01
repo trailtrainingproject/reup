@@ -40,14 +40,19 @@ import {
   Flag,
   Backpack,
   ClipboardCheck,
-  Smartphone
+  Smartphone,
+  Droplets
 } from 'lucide-react';
 import { supabase } from '../lib/supabase';
 import { Race, GearChecklistItem, DropBagItem } from '../types/trailx';
 import { analyzeGPX, buildRaceSectorsFromGPX } from '../lib/gpx-analyzer';
 import { parseActivityFiles, ParsedFileDiagnostic } from '../lib/fit-analyzer';
 import { fetchWeatherEstimate } from '../lib/weather';
-import { generatePreRaceNutrition } from '../lib/nutrition';
+import {
+  generatePreRaceNutrition,
+  buildDuringRaceSectorNutrition,
+  summarizeDuringRacePlan
+} from '../lib/nutrition';
 import { analyzeLactateCurve, LactateStage, LactateAnalysisResult } from '../lib/lactate';
 import { localStorageService, LocalAthlete } from '../lib/storage';
 import AthleteRaceView from '../components/AthleteRaceView';
@@ -94,6 +99,54 @@ function saveLocalLactateTest(test: SavedLactateTest): SavedLactateTest[] {
     localStorage.setItem(LACTATE_LOCAL_KEY, JSON.stringify(updated));
   }
   return updated;
+}
+
+export function parseDurationToMinutes(label?: string): number | null {
+  if (!label) return null;
+  let totalMinutes = 0;
+  const hourMatch = label.match(/(\d+)\s*h/i);
+  const minMatch = label.match(/(\d+)\s*m/i);
+  if (hourMatch) totalMinutes += parseInt(hourMatch[1], 10) * 60;
+  if (minMatch) totalMinutes += parseInt(minMatch[1], 10);
+  if (totalMinutes > 0) return totalMinutes;
+
+  const colonMatch = label.match(/(\d+):(\d{2})/);
+  if (colonMatch) {
+    return parseInt(colonMatch[1], 10) * 60 + parseInt(colonMatch[2], 10);
+  }
+  return null;
+}
+
+export function extractTempMaxCelsius(tempMax?: string): number | undefined {
+  if (!tempMax) return undefined;
+  const match = tempMax.match(/-?\d+/);
+  return match ? parseInt(match[0], 10) : undefined;
+}
+
+export function getSectorNutritionForRace(race: Race, sector: any, sectorIndex: number) {
+  const totalSectors = Math.max(1, race.planSectors?.length || 1);
+  const parsedSectorMinutes = parseDurationToMinutes(sector?.estimatedTimeFormatted);
+  const parsedTotalMinutes = parseDurationToMinutes(race.estimatedTotalTime);
+  const fallbackMinutes = parsedTotalMinutes
+    ? parsedTotalMinutes / totalSectors
+    : Math.max(45, ((race.distance || 20) / totalSectors) * 9);
+
+  const durationMinutes = parsedSectorMinutes || fallbackMinutes;
+  const tempMaxCelsius = extractTempMaxCelsius(race.weatherEstimate?.tempMax);
+  const conditionText = `${race.weatherEstimate?.condition || ''} ${race.weatherEstimate?.humidity || ''}`.toLowerCase();
+  const isHotOrHumid =
+    (tempMaxCelsius !== undefined && tempMaxCelsius >= 24) ||
+    conditionText.includes('calor') ||
+    conditionText.includes('quente') ||
+    conditionText.includes('húmid') ||
+    conditionText.includes('humidade');
+
+  return buildDuringRaceSectorNutrition({
+    durationMinutes,
+    carbsPerHour: race.targetCarbsPerHour || 60,
+    tempMaxCelsius,
+    isHotOrHumid: isHotOrHumid || sectorIndex >= 2 && (tempMaxCelsius ?? 18) >= 21,
+  });
 }
 
 export default function CoachDashboard() {
@@ -1438,18 +1491,23 @@ export default function CoachDashboard() {
 
                               {isExpanded && (
                                 <div className="grid grid-cols-1 md:grid-cols-3 gap-3 pt-4 border-t border-slate-800">
-                                  {race.planSectors.map((sec, idx) => (
-                                    <div key={idx} className="bg-slate-950 p-3 rounded-xl border border-slate-800 text-xs space-y-1">
-                                      <strong className="text-emerald-400 block">{sec.sector}</strong>
-                                      <span className="text-slate-300 block">{sec.distanceKm}</span>
-                                      <span className="text-teal-300 block text-[11px]">
-                                        Duração: <strong>{sec.estimatedTimeFormatted}</strong> • Passagem: {sec.cumulativeTimeFormatted}
-                                      </span>
-                                      <p className="text-slate-400 text-[11px]"><strong>Terreno:</strong> {sec.terrain}</p>
-                                      <p className="text-red-400 text-[11px]"><strong>FC:</strong> {sec.heartRateZone}</p>
-                                      <p className="text-emerald-400 text-[11px]"><strong>Nutrição:</strong> {sec.carbsTarget}</p>
-                                    </div>
-                                  ))}
+                                  {race.planSectors.map((sec, idx) => {
+                                    const nut = getSectorNutritionForRace(race, sec, idx);
+                                    return (
+                                      <div key={idx} className="bg-slate-950 p-3 rounded-xl border border-slate-800 text-xs space-y-1">
+                                        <strong className="text-emerald-400 block">{sec.sector}</strong>
+                                        <span className="text-slate-300 block">{sec.distanceKm}</span>
+                                        <span className="text-teal-300 block text-[11px]">
+                                          Duração: <strong>{sec.estimatedTimeFormatted}</strong> • Passagem: {sec.cumulativeTimeFormatted}
+                                        </span>
+                                        <p className="text-slate-400 text-[11px]"><strong>Terreno:</strong> {sec.terrain}</p>
+                                        <p className="text-red-400 text-[11px]"><strong>FC:</strong> {sec.heartRateZone}</p>
+                                        <p className="text-emerald-400 text-[11px]">
+                                          <strong>Nutrição:</strong> {nut.totalCarbsGrams}g HC ({nut.practicalMix}) • {nut.totalHydrationMl}ml • {nut.totalSodiumMg}mg Na+
+                                        </p>
+                                      </div>
+                                    );
+                                  })}
                                 </div>
                               )}
                             </div>
@@ -1947,6 +2005,10 @@ export default function CoachDashboard() {
                       const isExpanded = expandedRaceIds[race.id];
                       const gearList = race.gearChecklist || DEFAULT_GEAR;
                       const checkedCount = gearList.filter((g) => g.checked).length;
+                      const sectorNutritionList = (race.planSectors || []).map((sec, idx) =>
+                        getSectorNutritionForRace(race, sec, idx)
+                      );
+                      const raceNutritionSummary = summarizeDuringRacePlan(sectorNutritionList);
 
                       return (
                         <div key={race.id} id={`race-card-${race.id}`} className="bg-slate-900 border border-slate-800 rounded-2xl p-6 sm:p-8 space-y-6 shadow-xl print:bg-white print:text-black print:border-none print:shadow-none">
@@ -2058,26 +2120,64 @@ export default function CoachDashboard() {
                                 </div>
                               )}
 
+                              {/* Resumo Global Durante a Prova */}
+                              <div className="bg-slate-950 p-4 rounded-xl border border-teal-500/30 space-y-3">
+                                <h4 className="text-xs font-bold text-teal-300 uppercase tracking-wide flex items-center gap-2">
+                                  <Droplets className="h-4 w-4" /> Resumo de Nutrição Durante a Prova
+                                </h4>
+                                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+                                  <div className="bg-slate-900 p-3 rounded-lg border border-slate-800">
+                                    <span className="text-[11px] text-slate-400 block">Hidratos Totais</span>
+                                    <strong className="text-base font-black text-emerald-400">{raceNutritionSummary.totalCarbsGrams}g HC</strong>
+                                  </div>
+                                  <div className="bg-slate-900 p-3 rounded-lg border border-slate-800">
+                                    <span className="text-[11px] text-slate-400 block">Líquidos Totais</span>
+                                    <strong className="text-base font-black text-blue-300">{raceNutritionSummary.totalHydrationLiters} L</strong>
+                                  </div>
+                                  <div className="bg-slate-900 p-3 rounded-lg border border-slate-800">
+                                    <span className="text-[11px] text-slate-400 block">Sódio Total</span>
+                                    <strong className="text-base font-black text-amber-300">{raceNutritionSummary.totalSodiumMg} mg</strong>
+                                  </div>
+                                  <div className="bg-slate-900 p-3 rounded-lg border border-slate-800">
+                                    <span className="text-[11px] text-slate-400 block">Equivalente Géis (25g)</span>
+                                    <strong className="text-base font-black text-teal-300">~{raceNutritionSummary.estimatedGels25g} un.</strong>
+                                  </div>
+                                </div>
+                              </div>
+
+                              {/* Cartões por Troço com Nutrição Detalhada */}
                               <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-                                {race.planSectors.map((sec, idx) => (
-                                  <div key={idx} className="bg-slate-950 p-4 rounded-xl border border-slate-800 space-y-2.5 text-xs">
-                                    <span className="font-bold text-emerald-400 uppercase tracking-wider block">{sec.sector}</span>
-                                    <div className="text-slate-200 font-semibold">{sec.distanceKm}</div>
-                                    {sec.estimatedTimeFormatted && (
-                                      <div className="text-[11px] text-teal-300 font-semibold">
-                                        Troço: {sec.estimatedTimeFormatted} • ETA: {sec.cumulativeTimeFormatted}
-                                      </div>
-                                    )}
-                                    <div className="space-y-1.5 pt-2 border-t border-slate-900">
-                                      <div><span className="text-slate-500 block">Altimetria</span><span className="text-slate-200">{sec.terrain}</span></div>
-                                      <div><span className="text-slate-500 block">FC Alvo</span><span className="text-red-400 font-medium">{sec.heartRateZone}</span></div>
-                                      <div><span className="text-slate-500 block">Hidratos & Líquidos</span><span className="text-emerald-400 font-medium">{sec.carbsTarget} • {sec.hydration}</span></div>
-                                      <div className="bg-slate-900/80 p-2 rounded-lg border border-slate-800 text-[11px] text-slate-400">
-                                        {sec.nutritionTips}
+                                {race.planSectors.map((sec, idx) => {
+                                  const nut = sectorNutritionList[idx];
+                                  return (
+                                    <div key={idx} className="bg-slate-950 p-4 rounded-xl border border-slate-800 space-y-2.5 text-xs">
+                                      <span className="font-bold text-emerald-400 uppercase tracking-wider block">{sec.sector}</span>
+                                      <div className="text-slate-200 font-semibold">{sec.distanceKm}</div>
+                                      {sec.estimatedTimeFormatted && (
+                                        <div className="text-[11px] text-teal-300 font-semibold">
+                                          Troço: {sec.estimatedTimeFormatted} • ETA: {sec.cumulativeTimeFormatted}
+                                        </div>
+                                      )}
+                                      <div className="space-y-1.5 pt-2 border-t border-slate-900">
+                                        <div><span className="text-slate-500 block">Altimetria</span><span className="text-slate-200">{sec.terrain}</span></div>
+                                        <div><span className="text-slate-500 block">FC Alvo</span><span className="text-red-400 font-medium">{sec.heartRateZone}</span></div>
+                                        <div>
+                                          <span className="text-slate-500 block">Nutrição no Troço</span>
+                                          <span className="text-emerald-400 font-semibold block">
+                                            {nut.totalCarbsGrams}g HC ({nut.targetCarbsPerHour}g/h • cada {nut.intakeEveryMinutes} min)
+                                          </span>
+                                          <span className="text-blue-300 font-medium block">
+                                            {nut.totalHydrationMl} ml ({nut.hydrationMlPerHour} ml/h) • {nut.totalSodiumMg} mg Na+
+                                          </span>
+                                        </div>
+                                        <div className="bg-slate-900/80 p-2 rounded-lg border border-slate-800 text-[11px] text-slate-300 space-y-1">
+                                          <strong className="text-emerald-300 block">Execução: {nut.practicalMix}</strong>
+                                          <p className="text-slate-400">{nut.stomachNote}</p>
+                                        </div>
                                       </div>
                                     </div>
-                                  </div>
-                                ))}
+                                  );
+                                })}
                               </div>
 
                               <div className="bg-slate-950 p-4 rounded-xl border border-slate-800 space-y-3 print:hidden">
@@ -2120,7 +2220,7 @@ export default function CoachDashboard() {
               )}
             </div>
           </div>
-        ) : null}
+        )}
       </main>
     </div>
   );
