@@ -1,5 +1,27 @@
 import type { RacePlanSector } from '../types/trailx';
 
+export interface RaceSegment {
+  name: string;
+  startKm: number;
+  endKm: number;
+  distanceKm: number;
+  elevationGainM: number;
+  elevationLossM: number;
+  estimatedTimeFormatted?: string;
+}
+
+export interface RaceAnalysis {
+  totalDistanceKm: number;
+  totalElevationGainM: number;
+  totalElevationLossM: number;
+  pointsCount: number;
+  estimatedTotalTime?: string;
+  segments?: RaceSegment[];
+}
+
+
+
+
 export interface GPXStats {
   totalDistanceKm: number;
   totalElevationGain: number;
