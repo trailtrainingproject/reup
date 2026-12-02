@@ -1,3 +1,5 @@
+import type { RacePlanSector } from '../types/trailx';
+
 export interface GPXStats {
   totalDistanceKm: number;
   totalElevationGain: number;
@@ -10,23 +12,6 @@ export interface AthletePaceInput {
   uphillPace?: string;
   downhillPace?: string;
   avgPace?: string;
-}
-
-export interface RaceSectorPlan {
-  sector: string;
-  startKm: number;
-  endKm: number;
-  distanceKm: string;
-  elevationGainM: number;
-  elevationLossM: number;
-  avgGradientPercent: number;
-  estimatedPaceFormatted: string;
-  estimatedTimeMinutes: number;
-  estimatedTimeFormatted: string;
-  cumulativeTimeFormatted: string;
-  terrain: string;
-  heartRateZone: string;
-  carbsGrams: number;
 }
 
 export interface BuildRaceSectorsParams {
@@ -43,7 +28,7 @@ export interface BuildRaceSectorsParams {
 
 export interface BuildRaceSectorsResult {
   stats: GPXStats;
-  sectors: RaceSectorPlan[];
+  sectors: RacePlanSector[];
   totalEstimatedMinutes: number;
   totalEstimatedTime: string;
 }
@@ -97,7 +82,6 @@ function parseTrackPoints(gpxText?: string | null): TrackPoint[] {
       if (points.length > 0) {
         const prev = points[points.length - 1];
         const stepKm = haversineKm(prev.lat, prev.lon, lat, lon);
-        // Ignora ruído microscópico (< 1m) que inflaciona altimetria
         if (stepKm < 0.001) continue;
         cumDistKm += stepKm;
       }
@@ -130,7 +114,6 @@ export function analyzeGPX(gpxText: string): GPXStats {
     if (pt.ele === null) continue;
     if (lastValidEle !== null) {
       const diff = pt.ele - lastValidEle;
-      // Limiar mínimo de 1.5m para reduzir ruído barométrico/GPS
       if (diff > 1.5) gain += diff;
       else if (diff < -1.5) loss += Math.abs(diff);
     }
@@ -145,9 +128,6 @@ export function analyzeGPX(gpxText: string): GPXStats {
   };
 }
 
-/**
- * Converte "4:30 min/km" ou "4:30" ou "5.5" em minutos por km (decimal).
- */
 export function parsePaceToMinPerKm(paceStr?: string, fallbackMinPerKm = 5.5): number {
   if (!paceStr) return fallbackMinPerKm;
   const cleaned = paceStr.trim();
@@ -188,27 +168,20 @@ export function formatMinutesToDuration(totalMinutes: number): string {
   return `${hours}h${String(mins).padStart(2, '0')}m`;
 }
 
-/**
- * Calcula o ritmo base (min/km) de um troço em função do gradiente médio (ex.: +0.08 = +8%, -0.07 = -7%).
- */
 function calculateGradientPaceMinPerKm(
   gradient: number,
   flatMinPerKm: number,
   uphillMinPerKm: number,
   downhillMinPerKm: number
 ): number {
-  // Plano / ligeira ondulação (-2% a +2%)
   if (gradient >= -0.02 && gradient <= 0.02) {
     return flatMinPerKm;
   }
 
-  // Subida (gradient > +2%)
   if (gradient > 0.02) {
-    // Interpola suavemente até 12% de declive médio usando o ritmo de subida do atleta
     const slopeRatio = Math.min(1, Math.max(0, (gradient - 0.02) / 0.1));
     let pace = flatMinPerKm + (uphillMinPerKm - flatMinPerKm) * slopeRatio;
 
-    // Penalização extra acima de 12% (ex.: inclinações fortes / caminhada)
     if (gradient > 0.12) {
       const extraSlope = gradient - 0.12;
       pace *= 1 + extraSlope * 2.4;
@@ -217,21 +190,16 @@ function calculateGradientPaceMinPerKm(
     return pace;
   }
 
-  // Descida (gradient < -2%)
-  const absGrad = Math.abs(gradient); // ex.: 0.08 para -8%
-  // Ponto ótimo de descida rápida ronda os 6%-8%; além disso aumenta o impacto técnico e travagem
+  const absGrad = Math.abs(gradient);
   if (absGrad <= 0.08) {
     const t = (absGrad - 0.02) / 0.06;
     return flatMinPerKm + (downhillMinPerKm - flatMinPerKm) * t;
-  } else {
-    const extraDrop = Math.min(0.25, absGrad - 0.08);
-    return downhillMinPerKm * (1 + extraDrop * 1.65);
   }
+
+  const extraDrop = Math.min(0.25, absGrad - 0.08);
+  return downhillMinPerKm * (1 + extraDrop * 1.65);
 }
 
-/**
- * Fator progressivo de fadiga acumulada ao longo da prova (>= 1.0).
- */
 function calculateFatigueMultiplier(
   progressMidRatio: number,
   totalDistanceKm: number,
@@ -302,7 +270,6 @@ function getSliceMetrics(
     }
   }
 
-  // Fallback proporcional quando não há pontos detalhados no troço
   const ratio = sliceDistKm / Math.max(1, fallbackTotalDistKm);
   const gainM = Math.round(fallbackTotalGainM * ratio);
   const lossM = Math.round(gainM * 0.92);
@@ -314,12 +281,14 @@ function getSliceMetrics(
 
 export function buildRaceSectorsFromGPX(params: BuildRaceSectorsParams): BuildRaceSectorsResult {
   const points = parseTrackPoints(params.gpxText);
-  const gpxStats = params.gpxText ? analyzeGPX(params.gpxText) : {
-    totalDistanceKm: 0,
-    totalElevationGain: 0,
-    totalElevationLoss: 0,
-    pointsCount: 0,
-  };
+  const gpxStats = params.gpxText
+    ? analyzeGPX(params.gpxText)
+    : {
+        totalDistanceKm: 0,
+        totalElevationGain: 0,
+        totalElevationLoss: 0,
+        pointsCount: 0,
+      };
 
   const totalDistanceKm = params.distanceKm > 0 ? params.distanceKm : gpxStats.totalDistanceKm || 20;
   const totalElevationGain =
@@ -343,13 +312,13 @@ export function buildRaceSectorsFromGPX(params: BuildRaceSectorsParams): BuildRa
       : [0, totalDistanceKm * 0.35, totalDistanceKm * 0.72, totalDistanceKm];
 
   const carbsPerHour = params.carbsPerHour || 60;
-  const sectors: RaceSectorPlan[] = [];
+  const sectors: RacePlanSector[] = [];
   let cumulativeMinutes = 0;
 
   for (let i = 0; i < boundaries.length - 1; i++) {
     const startKm = Number(boundaries[i].toFixed(1));
     const endKm = Number(boundaries[i + 1].toFixed(1));
-    const segDistKm = Math.max(0.1, endKm - startKm);
+    const segDistKm = Number(Math.max(0.1, endKm - startKm).toFixed(1));
 
     const { gainM, lossM, avgGradient, terrainLabel } = getSliceMetrics(
       points,
@@ -367,23 +336,32 @@ export function buildRaceSectorsFromGPX(params: BuildRaceSectorsParams): BuildRa
     const sectorMinutes = segDistKm * adjustedPace;
     cumulativeMinutes += sectorMinutes;
 
-    const carbsGrams = Math.round((sectorMinutes / 60) * carbsPerHour);
+    const totalCarbsGrams = Math.round((sectorMinutes / 60) * carbsPerHour);
+    const hydrationMl = Math.round((sectorMinutes / 60) * 550);
+
+    const nutritionTips =
+      avgGradient > 0.06
+        ? 'Preferir gel ou bebida isotónica de fácil absorção antes de subidas exigentes.'
+        : avgGradient < -0.05
+        ? 'Aproveitar descida para ingerir líquidos e hidratos com calma, sem forçar o estômago.'
+        : 'Manter ingestão regular a cada 20–30 min e repor eletrólitos conforme calor.';
 
     sectors.push({
       sector: validCheckpoints.length > 0 ? `Troço ${i + 1} (até Km ${endKm})` : `Troço ${i + 1}`,
-      startKm,
-      endKm,
       distanceKm: `Km ${startKm} → Km ${endKm} (${segDistKm.toFixed(1)} km)`,
-      elevationGainM: gainM,
-      elevationLossM: lossM,
-      avgGradientPercent: Number((avgGradient * 100).toFixed(1)),
-      estimatedPaceFormatted: formatPaceMinPerKm(adjustedPace),
-      estimatedTimeMinutes: Number(sectorMinutes.toFixed(1)),
+      segmentDistanceKm: segDistKm,
+      elevationGain: gainM,
+      elevationLoss: lossM,
+      estimatedMinutes: Number(sectorMinutes.toFixed(1)),
       estimatedTimeFormatted: formatMinutesToDuration(sectorMinutes),
       cumulativeTimeFormatted: formatMinutesToDuration(cumulativeMinutes),
       terrain: terrainLabel,
+      targetPace: formatPaceMinPerKm(adjustedPace),
       heartRateZone: buildHeartRateTargetLabel(avgGradient, params.maxHR, params.restHR, params.lthr),
-      carbsGrams,
+      carbsTarget: `${totalCarbsGrams}g HC (${carbsPerHour}g/h)`,
+      totalCarbsGrams,
+      hydration: `~${hydrationMl} ml`,
+      nutritionTips,
     });
   }
 
