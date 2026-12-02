@@ -1,33 +1,15 @@
 import type { RacePlanSector } from '../types/trailx';
 
-export interface RaceSegment {
-  name: string;
-  startKm: number;
-  endKm: number;
-  distanceKm: number;
-  elevationGainM: number;
-  elevationLossM: number;
-  estimatedTimeFormatted?: string;
-}
-
 export interface RaceAnalysis {
-  totalDistanceKm: number;
-  totalElevationGainM: number;
-  totalElevationLossM: number;
-  pointsCount: number;
-  estimatedTotalTime?: string;
-  segments?: RaceSegment[];
-}
-
-
-
-
-export interface GPXStats {
   totalDistanceKm: number;
   totalElevationGain: number;
   totalElevationLoss: number;
   pointsCount: number;
+  estimatedTimeHours: number;
+  recommendedCarbsGramPerHour: number;
 }
+
+export type GPXStats = RaceAnalysis;
 
 export interface AthletePaceInput {
   flatPace?: string;
@@ -49,7 +31,7 @@ export interface BuildRaceSectorsParams {
 }
 
 export interface BuildRaceSectorsResult {
-  stats: GPXStats;
+  stats: RaceAnalysis;
   sectors: RacePlanSector[];
   totalEstimatedMinutes: number;
   totalEstimatedTime: string;
@@ -117,39 +99,6 @@ function parseTrackPoints(gpxText?: string | null): TrackPoint[] {
   }
 }
 
-export function analyzeGPX(gpxText: string): GPXStats {
-  const points = parseTrackPoints(gpxText);
-  if (points.length < 2) {
-    return {
-      totalDistanceKm: 0,
-      totalElevationGain: 0,
-      totalElevationLoss: 0,
-      pointsCount: points.length,
-    };
-  }
-
-  let gain = 0;
-  let loss = 0;
-  let lastValidEle: number | null = null;
-
-  for (const pt of points) {
-    if (pt.ele === null) continue;
-    if (lastValidEle !== null) {
-      const diff = pt.ele - lastValidEle;
-      if (diff > 1.5) gain += diff;
-      else if (diff < -1.5) loss += Math.abs(diff);
-    }
-    lastValidEle = pt.ele;
-  }
-
-  return {
-    totalDistanceKm: Number(points[points.length - 1].cumDistKm.toFixed(2)),
-    totalElevationGain: Math.round(gain),
-    totalElevationLoss: Math.round(loss),
-    pointsCount: points.length,
-  };
-}
-
 export function parsePaceToMinPerKm(paceStr?: string, fallbackMinPerKm = 5.5): number {
   if (!paceStr) return fallbackMinPerKm;
   const cleaned = paceStr.trim();
@@ -188,6 +137,60 @@ export function formatMinutesToDuration(totalMinutes: number): string {
   const mins = safeMins % 60;
   if (hours === 0) return `${mins}m`;
   return `${hours}h${String(mins).padStart(2, '0')}m`;
+}
+
+function estimateRecommendedCarbs(estimatedHours: number): number {
+  if (estimatedHours >= 5) return 80;
+  if (estimatedHours >= 3) return 70;
+  if (estimatedHours >= 1.5) return 60;
+  return 45;
+}
+
+export function analyzeGPX(gpxText: string): RaceAnalysis {
+  const points = parseTrackPoints(gpxText);
+  if (points.length < 2) {
+    return {
+      totalDistanceKm: 0,
+      totalElevationGain: 0,
+      totalElevationLoss: 0,
+      pointsCount: points.length,
+      estimatedTimeHours: 0,
+      recommendedCarbsGramPerHour: 60,
+    };
+  }
+
+  let gain = 0;
+  let loss = 0;
+  let lastValidEle: number | null = null;
+
+  for (const pt of points) {
+    if (pt.ele === null) continue;
+    if (lastValidEle !== null) {
+      const diff = pt.ele - lastValidEle;
+      if (diff > 1.5) gain += diff;
+      else if (diff < -1.5) loss += Math.abs(diff);
+    }
+    lastValidEle = pt.ele;
+  }
+
+  const totalDistanceKm = Number(points[points.length - 1].cumDistKm.toFixed(2));
+  const totalElevationGain = Math.round(gain);
+  const totalElevationLoss = Math.round(loss);
+
+  // Regra base tipo Naismith ajustada a trail running (~10 km/h em plano + 1h por cada 600m D+)
+  const estimatedTimeHours = Number(
+    (totalDistanceKm / 10 + totalElevationGain / 600).toFixed(1)
+  );
+  const recommendedCarbsGramPerHour = estimateRecommendedCarbs(estimatedTimeHours);
+
+  return {
+    totalDistanceKm,
+    totalElevationGain,
+    totalElevationLoss,
+    pointsCount: points.length,
+    estimatedTimeHours,
+    recommendedCarbsGramPerHour,
+  };
 }
 
 function calculateGradientPaceMinPerKm(
@@ -303,18 +306,20 @@ function getSliceMetrics(
 
 export function buildRaceSectorsFromGPX(params: BuildRaceSectorsParams): BuildRaceSectorsResult {
   const points = parseTrackPoints(params.gpxText);
-  const gpxStats = params.gpxText
+  const gpxAnalysis = params.gpxText
     ? analyzeGPX(params.gpxText)
     : {
         totalDistanceKm: 0,
         totalElevationGain: 0,
         totalElevationLoss: 0,
         pointsCount: 0,
+        estimatedTimeHours: 0,
+        recommendedCarbsGramPerHour: params.carbsPerHour || 60,
       };
 
-  const totalDistanceKm = params.distanceKm > 0 ? params.distanceKm : gpxStats.totalDistanceKm || 20;
+  const totalDistanceKm = params.distanceKm > 0 ? params.distanceKm : gpxAnalysis.totalDistanceKm || 20;
   const totalElevationGain =
-    params.elevationGain > 0 ? params.elevationGain : gpxStats.totalElevationGain || 0;
+    params.elevationGain > 0 ? params.elevationGain : gpxAnalysis.totalElevationGain || 0;
 
   const flatPace = parsePaceToMinPerKm(params.paces?.flatPace || params.paces?.avgPace, 5.2);
   const uphillPace = parsePaceToMinPerKm(params.paces?.uphillPace, flatPace * 1.45);
@@ -387,12 +392,16 @@ export function buildRaceSectorsFromGPX(params: BuildRaceSectorsParams): BuildRa
     });
   }
 
+  const totalHours = Number((cumulativeMinutes / 60).toFixed(1));
+
   return {
     stats: {
-      totalDistanceKm: gpxStats.totalDistanceKm || totalDistanceKm,
-      totalElevationGain: gpxStats.totalElevationGain || totalElevationGain,
-      totalElevationLoss: gpxStats.totalElevationLoss || Math.round(totalElevationGain * 0.92),
-      pointsCount: gpxStats.pointsCount,
+      totalDistanceKm: gpxAnalysis.totalDistanceKm || totalDistanceKm,
+      totalElevationGain: gpxAnalysis.totalElevationGain || totalElevationGain,
+      totalElevationLoss: gpxAnalysis.totalElevationLoss || Math.round(totalElevationGain * 0.92),
+      pointsCount: gpxAnalysis.pointsCount,
+      estimatedTimeHours: gpxAnalysis.estimatedTimeHours || totalHours,
+      recommendedCarbsGramPerHour: gpxAnalysis.recommendedCarbsGramPerHour || carbsPerHour,
     },
     sectors,
     totalEstimatedMinutes: Math.round(cumulativeMinutes),
