@@ -35,7 +35,6 @@ export interface ParsedTrainingSummary {
 function normalizeDistanceKm(rawDist: any): number {
   const val = Number(rawDist);
   if (!Number.isFinite(val) || val <= 0) return 0;
-  // Se vier claramente em metros (ex.: 15400 numa corrida), converte para km
   if (val > 500) return Number((val / 1000).toFixed(3));
   return Number(val.toFixed(3));
 }
@@ -43,7 +42,7 @@ function normalizeDistanceKm(rawDist: any): number {
 function normalizeSpeedKmh(rawSpeed: any, distKm: number, hours: number): number {
   const val = Number(rawSpeed);
   if (Number.isFinite(val) && val > 0) {
-    // Em corrida/trail, uma velocidade < 7.5 com distância > 2 km em < 10h costuma estar em m/s (ex.: 3.2 m/s = 11.52 km/h)
+    // Em corrida/trail, valores < 7.5 podem vir em m/s quando a velocidade real em km/h é superior
     if (val < 7.5 && distKm > 2 && hours > 0 && distKm / hours > 7.5) {
       return Number((val * 3.6).toFixed(2));
     }
@@ -64,6 +63,83 @@ function formatPaceFromSpeedKmh(speedKmh: number): string {
   return `${paceMin}:${padSec(paceSec)} min/km`;
 }
 
+interface SlopeSpeedSamples {
+  flatSpeeds: number[];
+  uphillSpeeds: number[];
+  downhillSpeeds: number[];
+}
+
+function extractSlopeSpeedsFromRecords(records: any[]): SlopeSpeedSamples {
+  const result: SlopeSpeedSamples = {
+    flatSpeeds: [],
+    uphillSpeeds: [],
+    downhillSpeeds: [],
+  };
+
+  if (!Array.isArray(records) || records.length < 2) return result;
+
+  let prevDistKm: number | null = null;
+  let prevEle: number | null = null;
+  let prevTs: number | null = null;
+
+  for (const r of records) {
+    const distKm = normalizeDistanceKm(r.distance);
+    const eleRaw = r.enhanced_altitude ?? r.altitude;
+    const ele = typeof eleRaw === 'number' && Number.isFinite(eleRaw) ? eleRaw : null;
+    const ts = r.timestamp ? new Date(r.timestamp).getTime() : NaN;
+
+    if (
+      distKm > 0 &&
+      prevDistKm !== null &&
+      distKm > prevDistKm &&
+      Number.isFinite(ts) &&
+      prevTs !== null &&
+      ts > prevTs
+    ) {
+      const dDistKm = distKm - prevDistKm;
+      const dtHours = (ts - prevTs) / 3600000;
+
+      // Agrupa em janelas úteis (> 50m e < 10 min) para reduzir ruído de GPS/altímetro
+      if (dDistKm >= 0.05 && dtHours > 0 && dtHours < 1 / 6) {
+        const segSpeedKmh = normalizeSpeedKmh(r.enhanced_speed ?? r.speed, dDistKm, dtHours);
+
+        if (segSpeedKmh >= 2.5 && segSpeedKmh <= 28) {
+          if (ele !== null && prevEle !== null) {
+            const dEleM = ele - prevEle;
+            const gradient = dEleM / (dDistKm * 1000);
+
+            if (gradient > 0.025) {
+              result.uphillSpeeds.push(segSpeedKmh);
+            } else if (gradient < -0.025) {
+              result.downhillSpeeds.push(segSpeedKmh);
+            } else {
+              result.flatSpeeds.push(segSpeedKmh);
+            }
+          } else {
+            result.flatSpeeds.push(segSpeedKmh);
+          }
+        }
+
+        prevDistKm = distKm;
+        prevEle = ele;
+        prevTs = ts;
+        continue;
+      }
+    }
+
+    if (distKm > 0) prevDistKm = distKm;
+    if (ele !== null) prevEle = ele;
+    if (Number.isFinite(ts)) prevTs = ts;
+  }
+
+  return result;
+}
+
+function average(values: number[]): number | null {
+  if (values.length === 0) return null;
+  return values.reduce((acc, v) => acc + v, 0) / values.length;
+}
+
 export async function parseActivityFiles(files: File[]): Promise<ParsedTrainingSummary | null> {
   let totalKm = 0;
   let totalHours = 0;
@@ -71,6 +147,9 @@ export async function parseActivityFiles(files: File[]): Promise<ParsedTrainingS
   const maxHrValues: number[] = [];
   const avgHrValues: number[] = [];
   const speedValues: number[] = [];
+  const flatSpeedSamples: number[] = [];
+  const uphillSpeedSamples: number[] = [];
+  const downhillSpeedSamples: number[] = [];
   const diagnostics: ParsedFileDiagnostic[] = [];
   let parsedCount = 0;
 
@@ -127,18 +206,40 @@ export async function parseActivityFiles(files: File[]): Promise<ParsedTrainingS
           let rawSpeed: any;
 
           if (sessions.length > 0) {
-            const session = sessions[0];
-            distKm = normalizeDistanceKm(session.total_distance);
-            const timeSec =
-              Number(session.total_timer_time) ||
-              Number(session.total_elapsed_time) ||
-              0;
-            hours = timeSec > 0 ? timeSec / 3600 : 0;
-            ascentM = Math.round(Number(session.total_ascent) || 0);
-            rawSpeed = session.enhanced_avg_speed || session.avg_speed;
+            let timeSecSum = 0;
+            const sessMaxHrs: number[] = [];
+            const sessAvgHrs: number[] = [];
+            const sessSpeeds: number[] = [];
 
-            if (session.max_heart_rate) fileMaxHr = Number(session.max_heart_rate);
-            if (session.average_heart_rate) fileAvgHr = Number(session.average_heart_rate);
+            for (const session of sessions) {
+              const sDist = normalizeDistanceKm(session.total_distance);
+              const sTimeSec =
+                Number(session.total_timer_time) ||
+                Number(session.total_elapsed_time) ||
+                0;
+              const sHours = sTimeSec > 0 ? sTimeSec / 3600 : 0;
+              const sAscent = Math.round(Number(session.total_ascent) || 0);
+              const sSpeedRaw = session.enhanced_avg_speed || session.avg_speed;
+
+              distKm += sDist;
+              timeSecSum += sTimeSec;
+              ascentM += sAscent;
+
+              const sSpeed = normalizeSpeedKmh(sSpeedRaw, sDist, sHours);
+              if (sSpeed > 0) sessSpeeds.push(sSpeed);
+
+              if (session.max_heart_rate) sessMaxHrs.push(Number(session.max_heart_rate));
+              if (session.average_heart_rate) sessAvgHrs.push(Number(session.average_heart_rate));
+            }
+
+            hours = timeSecSum > 0 ? timeSecSum / 3600 : 0;
+            if (sessMaxHrs.length > 0) fileMaxHr = Math.max(...sessMaxHrs);
+            if (sessAvgHrs.length > 0) {
+              fileAvgHr = Math.round(sessAvgHrs.reduce((a, b) => a + b, 0) / sessAvgHrs.length);
+            }
+            if (sessSpeeds.length > 0) {
+              rawSpeed = sessSpeeds.reduce((a, b) => a + b, 0) / sessSpeeds.length;
+            }
           } else if (laps.length > 0) {
             let timeSecSum = 0;
             const hrMaxList: number[] = [];
@@ -192,6 +293,13 @@ export async function parseActivityFiles(files: File[]): Promise<ParsedTrainingS
             ascentM = Math.round(gain);
             if (maxHr > 0) fileMaxHr = maxHr;
             if (hrCount > 0) fileAvgHr = Math.round(hrSum / hrCount);
+          }
+
+          if (data.records && data.records.length > 1) {
+            const slopeSamples = extractSlopeSpeedsFromRecords(data.records);
+            flatSpeedSamples.push(...slopeSamples.flatSpeeds);
+            uphillSpeedSamples.push(...slopeSamples.uphillSpeeds);
+            downhillSpeedSamples.push(...slopeSamples.downhillSpeeds);
           }
 
           if (distKm <= 0 && hours <= 0 && !fileMaxHr && !fileAvgHr) {
@@ -271,7 +379,17 @@ export async function parseActivityFiles(files: File[]): Promise<ParsedTrainingS
     avgHrValues.length > 0
       ? Math.round(avgHrValues.reduce((a, b) => a + b, 0) / avgHrValues.length)
       : 145;
-  const computedLthr = Math.round(avgMaxHr * 0.9);
+
+  // Estima LTHR combinando FC máxima e FC média de treino dentro de um intervalo fisiológico prudente
+  const rawLthr =
+    avgHrValues.length > 0
+      ? Math.round(avgMaxHr * 0.86 + Math.min(avgTrainingHeartRate, avgMaxHr * 0.9) * 0.04)
+      : Math.round(avgMaxHr * 0.9);
+  const computedLthr = Math.max(
+    Math.round(avgMaxHr * 0.84),
+    Math.min(Math.round(avgMaxHr * 0.93), rawLthr)
+  );
+
   const meanSpeedKmh =
     speedValues.length > 0
       ? speedValues.reduce((a, b) => a + b, 0) / speedValues.length
@@ -281,9 +399,14 @@ export async function parseActivityFiles(files: File[]): Promise<ParsedTrainingS
 
   const safeSpeed = meanSpeedKmh > 0.5 ? meanSpeedKmh : 10.0;
   const formattedPace = formatPaceFromSpeedKmh(safeSpeed);
-  const flatPace = formatPaceFromSpeedKmh(safeSpeed * 1.15);
-  const uphillPace = formatPaceFromSpeedKmh(safeSpeed * 0.68);
-  const downhillPace = formatPaceFromSpeedKmh(safeSpeed * 1.2);
+
+  const avgFlatSpeed = average(flatSpeedSamples) ?? safeSpeed * 1.15;
+  const avgUphillSpeed = average(uphillSpeedSamples) ?? safeSpeed * 0.68;
+  const avgDownhillSpeed = average(downhillSpeedSamples) ?? safeSpeed * 1.2;
+
+  const flatPace = formatPaceFromSpeedKmh(avgFlatSpeed);
+  const uphillPace = formatPaceFromSpeedKmh(avgUphillSpeed);
+  const downhillPace = formatPaceFromSpeedKmh(avgDownhillSpeed);
 
   return {
     weeklyKm: (totalKm * scaleToWeek).toFixed(1),
