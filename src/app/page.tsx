@@ -380,52 +380,109 @@ export default function CoachDashboard() {
         elevation: String(stats.totalElevationGain),
       }));
       setGpxSummaryMsg(
-        `GPX lido: ${stats.totalDistanceKm} km | +${stats.totalElevationGain}m D+ / -${stats.totalElevationLoss}m D- (${stats.pointsCount} pontos)`
+        `GPX lido: ${stats.totalDistanceKm} km | +${stats.totalElevationGain}m D+ / -${stats.totalElevationLoss}m D- (${stats.pointsCount} pontos) • Est.: ~${stats.estimatedTimeHours}h`
       );
     } catch (err: any) {
       setGpxSummaryMsg(`Erro ao ler GPX: ${err.message || 'ficheiro inválido'}`);
     }
   };
 
-  const handleActivityFilesUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = Array.from(e.target.files || []);
-    if (files.length === 0) return;
+  const handleClearActivityFiles = () => {
+    setActivityFiles([]);
+    setFitSummaryMsg(null);
+  };
 
-    setActivityFiles(files);
+  const handleActivityFilesUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const selectedFiles = Array.from(e.target.files || []);
+    if (selectedFiles.length === 0) return;
+
+    const mergedFiles = [...activityFiles];
+    for (const file of selectedFiles) {
+      const exists = mergedFiles.some(
+        (f) =>
+          f.name === file.name &&
+          f.size === file.size &&
+          f.lastModified === file.lastModified
+      );
+      if (!exists) {
+        mergedFiles.push(file);
+      }
+    }
+
+    e.target.value = '';
+    setActivityFiles(mergedFiles);
     setAnalyzingActivity(true);
     setFitSummaryMsg(null);
 
     try {
-      const summary = await parseActivityFiles(files);
-      if (summary && summary.filesProcessed > 0) {
+      const fitFiles = mergedFiles.filter((f) => /\.(fit|gz)$/i.test(f.name));
+      const gpxActivityFiles = mergedFiles.filter((f) => /\.gpx$/i.test(f.name));
+
+      const fitSummary = fitFiles.length > 0 ? await parseActivityFiles(fitFiles) : null;
+
+      let gpxDistKm = 0;
+      let gpxGainM = 0;
+      let gpxCount = 0;
+
+      for (const gf of gpxActivityFiles) {
+        const text = await gf.text();
+        const stats = analyzeGPX(text);
+        if (stats.totalDistanceKm > 0 || stats.totalElevationGain > 0) {
+          gpxDistKm += stats.totalDistanceKm;
+          gpxGainM += stats.totalElevationGain;
+          gpxCount++;
+        }
+      }
+
+      const hasFitData = Boolean(fitSummary && fitSummary.filesProcessed > 0);
+      const hasGpxData = gpxCount > 0;
+
+      if (hasFitData && fitSummary) {
+        const totalCombinedKm = Number((fitSummary.totalSampleKm + gpxDistKm).toFixed(1));
+        const totalCombinedDPlus = Math.round(fitSummary.totalSampleDPlus + gpxGainM);
+        const totalProcessed = fitSummary.filesProcessed + gpxCount;
+
         setRaceForm((prev) => ({
           ...prev,
-          weeklyKm: summary.weeklyKm,
-          weeklyHours: summary.weeklyHours,
-          weeklyDPlus: summary.weeklyDPlus,
-          maxHeartRate: summary.maxHeartRate,
-          testedMaxHR: summary.testedMaxHR,
-          avgTrainingHR: summary.avgTrainingHR,
-          lthr: summary.lthr,
-          avgPace: summary.avgPace,
-          avgSpeed: summary.avgSpeed,
-          flatPace: summary.flatPace,
-          uphillPace: summary.uphillPace,
-          downhillPace: summary.downhillPace,
+          weeklyKm: fitSummary.weeklyKm,
+          weeklyHours: fitSummary.weeklyHours,
+          weeklyDPlus: fitSummary.weeklyDPlus,
+          maxHeartRate: fitSummary.maxHeartRate,
+          testedMaxHR: fitSummary.testedMaxHR,
+          avgTrainingHR: fitSummary.avgTrainingHR,
+          lthr: fitSummary.lthr,
+          avgPace: fitSummary.avgPace,
+          avgSpeed: fitSummary.avgSpeed,
+          flatPace: fitSummary.flatPace,
+          uphillPace: fitSummary.uphillPace,
+          downhillPace: fitSummary.downhillPace,
         }));
+
         setFitSummaryMsg(
-          `${summary.filesProcessed} treino(s) lido(s): ${summary.totalSampleKm} km, +${summary.totalSampleDPlus}m D+, Ritmo médio ${summary.avgPace}, FC Máx ${summary.maxHeartRate} bpm`
+          `${totalProcessed} ficheiro(s) analisado(s) (${totalCombinedKm} km, +${totalCombinedDPlus}m D+) — Perfil fisiológico e ritmos preenchidos automaticamente (Plano ${fitSummary.flatPace} • Subida ${fitSummary.uphillPace} • Descida ${fitSummary.downhillPace} • LTHR ${fitSummary.lthr} bpm).`
+        );
+      } else if (hasGpxData) {
+        const estimatedWeeklyKm = (gpxDistKm * (gpxCount >= 3 ? 1 : 3.5)).toFixed(1);
+        const estimatedWeeklyDPlus = String(Math.round(gpxGainM * (gpxCount >= 3 ? 1 : 3.5)));
+
+        setRaceForm((prev) => ({
+          ...prev,
+          weeklyKm: estimatedWeeklyKm,
+          weeklyDPlus: estimatedWeeklyDPlus,
+        }));
+
+        setFitSummaryMsg(
+          `${gpxCount} ficheiro(s) GPX de treino lido(s) (${gpxDistKm.toFixed(1)} km, +${gpxGainM}m D+) — Volumes atualizados automaticamente.`
         );
       } else {
-        setFitSummaryMsg('Não foi possível extrair sessões válidas deste(s) ficheiro(s) .FIT/.GZ.');
+        setFitSummaryMsg('Não foi possível extrair dados válidos dos ficheiros carregados.');
       }
     } catch {
-      setFitSummaryMsg('Erro técnico ao interpretar os ficheiros .FIT.');
+      setFitSummaryMsg('Erro técnico ao interpretar os ficheiros de treino.');
     } finally {
       setAnalyzingActivity(false);
     }
   };
-  
 
   const parseCheckpointsInput = (input: string, maxDist: number): number[] => {
     return input
@@ -445,6 +502,7 @@ export default function CoachDashboard() {
     const carbs = parseInt(raceForm.targetCarbsPerHour, 10) || 60;
     const maxHR = parseInt(raceForm.maxHeartRate, 10) || 185;
     const restHR = parseInt(raceForm.restingHeartRate, 10) || 50;
+    const lthrVal = parseInt(raceForm.lthr, 10) || undefined;
     const checkpointKms = parseCheckpointsInput(raceForm.checkpointsInput, dist);
 
     let gpxTextContent: string | null = null;
@@ -458,10 +516,12 @@ export default function CoachDashboard() {
       carbsPerHour: carbs,
       maxHR,
       restHR,
+      lthr: lthrVal,
       paces: {
         flatPace: raceForm.flatPace,
         uphillPace: raceForm.uphillPace,
         downhillPace: raceForm.downhillPace,
+        avgPace: raceForm.avgPace,
       },
       gpxText: gpxTextContent,
       checkpointKm: checkpointKms.length > 0 ? checkpointKms : undefined,
@@ -1243,7 +1303,7 @@ export default function CoachDashboard() {
                                       <strong className="text-emerald-400 block">{sec.sector}</strong>
                                       <span className="text-slate-300 block">{sec.distanceKm}</span>
                                       <span className="text-teal-300 block text-[11px]">
-                                        Duração: <strong>{sec.estimatedTimeFormatted}</strong> • Passagem: {sec.cumulativeTimeFormatted}
+                                        Ritmo: <strong>{sec.targetPace}</strong> • Duração: <strong>{sec.estimatedTimeFormatted}</strong> • ETA: {sec.cumulativeTimeFormatted}
                                       </span>
                                       <p className="text-slate-400 text-[11px]"><strong>Terreno:</strong> {sec.terrain}</p>
                                       <p className="text-red-400 text-[11px]"><strong>FC:</strong> {sec.heartRateZone}</p>
@@ -1521,7 +1581,7 @@ export default function CoachDashboard() {
                         </label>
                         <input
                           type="text"
-                          placeholder="ex: 12, 25, 38 (deixe vazio para divisão automática 25% / 65% / 100%)"
+                          placeholder="ex: 12, 25, 38 (deixe vazio para divisão automática)"
                           value={raceForm.checkpointsInput}
                           onChange={(e) => setRaceForm({ ...raceForm, checkpointsInput: e.target.value })}
                           className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-sm text-white focus:outline-none focus:border-emerald-500"
@@ -1548,34 +1608,45 @@ export default function CoachDashboard() {
                       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                         <div>
                           <h3 className="text-xs font-bold text-emerald-400 uppercase tracking-wide flex items-center gap-1.5">
-                            <Zap className="h-4 w-4" /> 2. Opcional: Importar Ficheiros de Treino (.FIT ou .GZ)
+                            <Zap className="h-4 w-4" /> 2. Importar Múltiplos Ficheiros de Treino (.FIT, .GZ ou .GPX)
                           </h3>
                           <p className="text-[11px] text-slate-400 mt-0.5">
-                            Carregue ficheiros de treino para calibrar ritmos, FC e volumes.
+                            Carregue um ou vários ficheiros para preencher automaticamente o perfil fisiológico e os ritmos.
                           </p>
                         </div>
-                        <label className="cursor-pointer bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 px-3 py-2 rounded-xl text-xs font-semibold flex items-center gap-2">
-                          <FileSpreadsheet className="h-4 w-4" /> Selecionar .FIT / .GZ
-                          <input
-                            type="file"
-                            multiple
-                            accept=".fit,.gz"
-                            onChange={handleActivityFilesUpload}
-                            className="hidden"
-                          />
-                        </label>
+                        <div className="flex items-center gap-2">
+                          {activityFiles.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={handleClearActivityFiles}
+                              className="bg-slate-900 hover:bg-slate-800 text-slate-300 border border-slate-700 px-3 py-2 rounded-xl text-xs font-semibold transition-all"
+                            >
+                              Limpar ({activityFiles.length})
+                            </button>
+                          )}
+                          <label className="cursor-pointer bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 px-3 py-2 rounded-xl text-xs font-semibold flex items-center gap-2">
+                            <FileSpreadsheet className="h-4 w-4" /> Adicionar Ficheiros
+                            <input
+                              type="file"
+                              multiple
+                              accept=".fit,.gz,.gpx"
+                              onChange={handleActivityFilesUpload}
+                              className="hidden"
+                            />
+                          </label>
+                        </div>
                       </div>
 
                       {analyzingActivity && (
                         <div className="flex items-center gap-3 text-xs text-emerald-400 py-2">
-                          <Loader2 className="h-4 w-4 animate-spin" /> A analisar ficheiros...
+                          <Loader2 className="h-4 w-4 animate-spin" /> A analisar ficheiros e atualizar perfil fisiológico...
                         </div>
                       )}
 
                       {activityFiles.length > 0 && !analyzingActivity && (
                         <div className="flex flex-wrap gap-2 pt-2">
                           {activityFiles.map((f, i) => (
-                            <span key={i} className="text-xs bg-slate-900 text-slate-300 border border-slate-800 px-3 py-1 rounded-lg flex items-center gap-1">
+                            <span key={`${f.name}-${f.lastModified}-${i}`} className="text-xs bg-slate-900 text-slate-300 border border-slate-800 px-3 py-1 rounded-lg flex items-center gap-1">
                               <CheckCircle2 className="h-3 w-3 text-emerald-400" /> {f.name}
                             </span>
                           ))}
@@ -1584,15 +1655,22 @@ export default function CoachDashboard() {
 
                       {fitSummaryMsg && !analyzingActivity && (
                         <p className="text-xs text-emerald-400 pt-1 flex items-center gap-1.5">
-                          <CheckCircle2 className="h-3.5 w-3.5" /> {fitSummaryMsg}
+                          <CheckCircle2 className="h-3.5 w-3.5 shrink-0" /> {fitSummaryMsg}
                         </p>
                       )}
                     </div>
 
                     <div className="space-y-6 pt-2">
-                      <h3 className="text-sm font-bold text-emerald-400 uppercase tracking-wide flex items-center gap-2 border-t border-slate-800 pt-6">
-                        <Activity className="h-4 w-4" /> 3. Perfil Fisiológico, Lactato & Ritmos
-                      </h3>
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-t border-slate-800 pt-6">
+                        <h3 className="text-sm font-bold text-emerald-400 uppercase tracking-wide flex items-center gap-2">
+                          <Activity className="h-4 w-4" /> 3. Perfil Fisiológico, Lactato & Ritmos
+                        </h3>
+                        {activityFiles.length > 0 && !analyzingActivity && (
+                          <span className="text-[11px] bg-emerald-500/10 text-emerald-300 border border-emerald-500/20 px-2.5 py-1 rounded-full">
+                            Preenchido automaticamente via {activityFiles.length} ficheiro(s)
+                          </span>
+                        )}
+                      </div>
 
                       <div className="bg-slate-950 p-4 rounded-xl border border-slate-800 space-y-4">
                         <span className="text-xs font-bold text-red-400 uppercase tracking-wider block flex items-center gap-1.5">
@@ -1639,7 +1717,7 @@ export default function CoachDashboard() {
                           </div>
                         </div>
 
-                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-2 border-t border-slate-900">
+                        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 pt-2 border-t border-slate-900">
                           <div>
                             <label className="block text-[11px] text-emerald-400 mb-1">Alvo Hidratos (g HC/h)</label>
                             <input
@@ -1664,6 +1742,15 @@ export default function CoachDashboard() {
                               type="text"
                               value={raceForm.uphillPace}
                               onChange={(e) => setRaceForm({ ...raceForm, uphillPace: e.target.value })}
+                              className="w-full bg-slate-900 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[11px] text-slate-400 mb-1">Ritmo em Descida</label>
+                            <input
+                              type="text"
+                              value={raceForm.downhillPace}
+                              onChange={(e) => setRaceForm({ ...raceForm, downhillPace: e.target.value })}
                               className="w-full bg-slate-900 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white"
                             />
                           </div>
@@ -1834,7 +1921,7 @@ export default function CoachDashboard() {
                                     <div className="text-slate-200 font-semibold">{sec.distanceKm}</div>
                                     {sec.estimatedTimeFormatted && (
                                       <div className="text-[11px] text-teal-300 font-semibold">
-                                        Troço: {sec.estimatedTimeFormatted} • ETA: {sec.cumulativeTimeFormatted}
+                                        Ritmo: {sec.targetPace} • Troço: {sec.estimatedTimeFormatted} • ETA: {sec.cumulativeTimeFormatted}
                                       </div>
                                     )}
                                     <div className="space-y-1.5 pt-2 border-t border-slate-900">
