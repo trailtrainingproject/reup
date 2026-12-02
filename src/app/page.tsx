@@ -425,6 +425,7 @@ export default function CoachDashboard() {
       setAnalyzingActivity(false);
     }
   };
+  
 
   const parseCheckpointsInput = (input: string, maxDist: number): number[] => {
     return input
